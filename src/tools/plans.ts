@@ -1,5 +1,4 @@
 /** User and plan (budget) tools. YNAB now calls budgets "plans"; the API paths are /plans/... */
-import { boolean, object, string } from "apps";
 import { LIMITS } from "../config.ts";
 import { InputError } from "../core/errors.ts";
 import { boundedInt, readBudgetId, serverKnowledge } from "../core/validate.ts";
@@ -9,7 +8,7 @@ import { formatAccount, formatCategory, formatMonthSummary, formatPayee, formatS
 import { sumMilliunits } from "../core/money.ts";
 import type { PlanSummary } from "../ynab/types.ts";
 import { defineQuery, type ToolGroup } from "./define.ts";
-import { budgetIdRead, lastKnowledge, limit } from "./schemas.ts";
+import { boolean, budgetIdRead, lastKnowledge, limit, object, string } from "./schemas.ts";
 
 function planInfo(p: PlanSummary): Record<string, unknown> {
   return {

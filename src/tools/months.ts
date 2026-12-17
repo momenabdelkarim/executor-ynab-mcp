@@ -1,10 +1,9 @@
 /** Plan month and money movement tools (all read-only). */
-import { boolean, object } from "apps";
 import { readBudgetId, readMonth, serverKnowledge } from "../core/validate.ts";
 import * as api from "../ynab/api.ts";
 import { formatMoneyMovement, formatMonthDetail, formatMonthSummary } from "../ynab/format.ts";
 import { defineQuery, type ToolGroup } from "./define.ts";
-import { budgetIdRead, lastKnowledge, month } from "./schemas.ts";
+import { boolean, budgetIdRead, lastKnowledge, month, object } from "./schemas.ts";
 
 export const listMonths = defineQuery({
   name: "list_months",

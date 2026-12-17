@@ -7,20 +7,19 @@
  * create means deleting what it made, so that has its own tool, undo_create_by_delete, which
  * always asks a person to approve, like the delete tools.
  */
-import { boolean, object, string } from "apps";
 import { LIMITS } from "../config.ts";
-import { InputError, PreviewError, SafetyError, describeError } from "../core/errors.ts";
-import { boundedInt, readBudgetId } from "../core/validate.ts";
+import { InputError, PreviewError, SafetyError, UncertainOutcomeError, describeError } from "../core/errors.ts";
+import { boundedInt, readBudgetId, writeBudgetId } from "../core/validate.ts";
 import type { WriteServices } from "../services.ts";
-import { completeUndo, failUndo, getEntry, listEntries, releaseUndo, reserveUndo, type JournalEntry, type JournalInput } from "../store/journal.ts";
-import { createdTransactions, proposeUndo } from "../undo/engine.ts";
+import { completeUndo, failUndo, getEntry, listEntries, releaseUndo, reserveUndo, type JournalEntry, type JournalInput, type UndoProgress } from "../store/journal.ts";
+import { createdTransactions, proposeUndo, remainingPlan, type UndoProposal } from "../undo/engine.ts";
 import { DESTRUCTIVE_UNDO_TYPES, type UndoPlan } from "../undo/types.ts";
 import { snapshotFields } from "../ynab/transactions.ts";
 import { scheduledBody } from "../ynab/scheduled.ts";
 import type { ScheduledTransaction } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
-import { budgetIdRead, id, integer } from "./schemas.ts";
-import { isUncertain, type PlannedRequest } from "./write.ts";
+import { boolean, budgetIdRead, budgetIdWrite, id, integer, object, string } from "./schemas.ts";
+import { isUncertain, send } from "./write.ts";
 
 function entryId(value: unknown): string {
   if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
@@ -43,6 +42,7 @@ function summarize(entry: JournalEntry) {
     note: entry.note,
     undone_at: entry.undone_at,
     undone_by: entry.undone_by,
+    undo_progress: entry.progress,
   };
 }
 
@@ -86,10 +86,20 @@ export const previewUndo = defineQuery({
   title: "Preview undo",
   description:
     "Show exactly what undoing an entry would send to YNAB, after checking current state. Lists conflicts (changes made since the original write) that would block it, and returns a fingerprint to pass as expected_fingerprint so the undo runs only if nothing changed in between. Read-only.",
-  input: object({ entry_id: id("Entry ID from list_undo_history.") }),
+  input: object({ entry_id: id("Entry ID from list_undo_history."), budget_id: budgetIdWrite().optional() }),
   run: async (s, input) => {
     const entry = getEntry(s.sql, s.owner, entryId(input.entry_id));
+    if (input.budget_id !== undefined && writeBudgetId(input.budget_id) !== entry.budget_id) {
+      throw new SafetyError(`Entry ${entry.id} belongs to plan ${entry.budget_id}, not ${input.budget_id}.`);
+    }
     const proposal = await proposeUndo(s, entry);
+    // The undo call repeats these reads, then must fit every write in the same request budget.
+    const readsUsed = s.ynab.maxRequests - s.ynab.remainingRequests;
+    if (readsUsed + proposal.requests.length > s.ynab.maxRequests) {
+      proposal.conflicts.push(
+        `This undo needs ${readsUsed} read(s) and ${proposal.requests.length} write(s), more than one call's ${s.ynab.maxRequests} YNAB requests.`,
+      );
+    }
     return {
       entry: summarize(entry),
       can_undo: proposal.conflicts.length === 0 && proposal.requests.length > 0,
@@ -100,26 +110,15 @@ export const previewUndo = defineQuery({
       conflicts: proposal.conflicts,
       warnings: proposal.warnings,
       expected_fingerprint: proposal.fingerprint || null,
+      budget_id: entry.budget_id,
+      write_requests: proposal.requests.length,
       next_step:
         proposal.conflicts.length > 0
           ? "Resolve the conflicts by hand in YNAB or with the update tools; this entry will not be undone automatically."
-          : `Call ${proposal.undo_tool} with entry_id and expected_fingerprint.`,
+          : `Call ${proposal.undo_tool} with entry_id, budget_id "${entry.budget_id}" and this expected_fingerprint.`,
     };
   },
 });
-
-async function send(s: WriteServices, request: PlannedRequest): Promise<unknown> {
-  switch (request.method) {
-    case "POST":
-      return s.ynab.post(request.path, request.body);
-    case "PUT":
-      return s.ynab.put(request.path, request.body);
-    case "PATCH":
-      return s.ynab.patch(request.path, request.body);
-    case "DELETE":
-      return s.ynab.delete(request.path);
-  }
-}
 
 /** For recreated entities, an audit entry that can itself be undone (deleting the recreation). */
 function auditUndo(plan: UndoPlan, responses: unknown[]): UndoPlan | null {
@@ -128,15 +127,34 @@ function auditUndo(plan: UndoPlan, responses: unknown[]): UndoPlan | null {
     return created.length > 0 ? { type: "delete_transactions", rows: created.map((t) => ({ id: t.id, expected: snapshotFields(t) })) } : null;
   }
   if (plan.type === "recreate_scheduled_transaction") {
-    const st = (responses[0] as { data?: { scheduled_transaction?: ScheduledTransaction } }).data?.scheduled_transaction;
+    const st = (responses[0] as { data?: { scheduled_transaction?: ScheduledTransaction } } | null)?.data?.scheduled_transaction;
     return st ? { type: "delete_scheduled_transaction", id: st.id, expected: scheduledBody(st) } : null;
   }
   return null;
 }
 
-async function executeUndo(s: WriteServices, input: { entry_id: string; expected_fingerprint?: string | undefined }, tool: "undo_operation" | "undo_create_by_delete") {
+class UnconfirmedResponse extends Error {
+  readonly mismatches: string[];
+  constructor(mismatches: string[]) {
+    super(`YNAB's answer did not confirm the change: ${mismatches.join("; ")}`);
+    this.mismatches = mismatches;
+  }
+}
+
+interface UndoInput {
+  entry_id: string;
+  budget_id: string;
+  expected_fingerprint: string;
+}
+
+async function executeUndo(s: WriteServices, input: UndoInput, tool: "undo_operation" | "undo_create_by_delete") {
   const id = entryId(input.entry_id);
+  const budgetId = writeBudgetId(input.budget_id);
+  const expectedFingerprint = fingerprintInput(input.expected_fingerprint);
   const entry = getEntry(s.sql, s.owner, id);
+  if (entry.budget_id !== budgetId) {
+    throw new SafetyError(`Entry ${id} belongs to plan ${entry.budget_id}, not ${budgetId}. Nothing was changed.`);
+  }
   const plan = entry.undo;
   if (entry.status !== "recorded" || !plan) {
     const proposal = await proposeUndo(s, entry);
@@ -151,7 +169,7 @@ async function executeUndo(s: WriteServices, input: { entry_id: string; expected
   }
   if (!reserveUndo(s.sql, s.owner, id)) throw new SafetyError(`Entry ${id} is no longer undoable (another undo may be running).`);
 
-  let proposal;
+  let proposal: UndoProposal;
   try {
     proposal = await proposeUndo(s, entry);
   } catch (error) {
@@ -162,23 +180,73 @@ async function executeUndo(s: WriteServices, input: { entry_id: string; expected
     releaseUndo(s.sql, s.owner, id);
     throw new SafetyError(`Undo refused, nothing was changed: ${proposal.conflicts.join(" ")}`);
   }
-  if (input.expected_fingerprint !== undefined && input.expected_fingerprint !== proposal.fingerprint) {
+  if (expectedFingerprint !== proposal.fingerprint) {
     releaseUndo(s.sql, s.owner, id);
     throw new PreviewError("Stale undo preview: YNAB state changed since preview_undo. Nothing was changed; preview again.");
+  }
+  // Every write must fit in what is left of this call's request budget, or none is sent.
+  if (proposal.requests.length > s.ynab.remainingRequests) {
+    releaseUndo(s.sql, s.owner, id);
+    throw new SafetyError(
+      `Undoing entry ${id} needs ${proposal.requests.length} YNAB write request(s), but only ${s.ynab.remainingRequests} of this call's ${s.ynab.maxRequests} remain after reading current state. Nothing was changed.`,
+    );
   }
 
   const responses: unknown[] = [];
   try {
-    for (const request of proposal.requests) responses.push(await send(s, request));
+    for (const [index, request] of proposal.requests.entries()) {
+      const response = await send(s, request);
+      const mismatches = proposal.checkResponse(index, response);
+      if (mismatches.length > 0) throw new UnconfirmedResponse(mismatches);
+      responses.push(response);
+    }
   } catch (error) {
-    if (responses.length === 0 && !isUncertain(error)) {
+    const confirmed = responses.length;
+    const unconfirmed = error instanceof UnconfirmedResponse;
+    const uncertain = unconfirmed || isUncertain(error);
+    if (confirmed === 0 && !uncertain) {
+      // YNAB refused the first request: nothing changed.
       releaseUndo(s.sql, s.owner, id);
       throw error;
     }
-    const status = isUncertain(error) ? "undo_uncertain" : "undo_failed";
-    const note = `Undo stopped after ${responses.length} of ${proposal.requests.length} request(s): ${describeError(error)}`;
-    failUndo(s.sql, s.owner, id, status, note);
-    throw new Error(`${status === "undo_uncertain" ? "UNCERTAIN" : "PARTIAL"} UNDO: ${note}. Check YNAB before doing anything else; the entry is marked ${status}.`);
+    const completedIds = proposal.targets.slice(0, confirmed).flat();
+    const inFlight = proposal.targets[confirmed] ?? [];
+    const notSent = proposal.targets.slice(confirmed + 1).flat();
+    const remaining = remainingPlan(plan, new Set([...inFlight, ...notSent]));
+    const resumeId = remaining ? crypto.randomUUID() : null;
+    const progress: UndoProgress = {
+      completed: completedIds,
+      in_flight: inFlight.length === 1 ? (inFlight[0] as string) : inFlight.length > 1 ? inFlight.join(",") : null,
+      in_flight_outcome: unconfirmed ? "unconfirmed" : uncertain ? "uncertain" : "not_applied",
+      not_sent: notSent,
+      resume_entry_id: resumeId,
+    };
+    const status = uncertain ? "undo_uncertain" : "undo_failed";
+    const note = `Undo stopped at request ${confirmed + 1} of ${proposal.requests.length}: ${describeError(error)}. Confirmed: ${completedIds.length}; not sent: ${notSent.length}.`;
+    const resume =
+      remaining && resumeId
+        ? {
+            id: resumeId,
+            input: {
+              budget_id: entry.budget_id,
+              tool: entry.tool,
+              summary: `REMAINDER of entry ${id}: ${entry.summary}`,
+              undo: remaining,
+              note: `What was left when undoing entry ${id} stopped. Preview it with preview_undo: rows already reversed are skipped.`,
+            } satisfies JournalInput,
+          }
+        : null;
+    try {
+      failUndo(s.sql, s.owner, s.now(), id, status, note, progress, resume);
+    } catch (journalError) {
+      throw new UncertainOutcomeError(
+        `${status === "undo_uncertain" ? "UNCERTAIN" : "PARTIAL"} UNDO: ${note} Recording this progress also failed (${describeError(journalError)}); confirmed IDs: ${completedIds.join(", ") || "none"}. Check YNAB before doing anything else.`,
+      );
+    }
+    const resumeHint = resumeId ? ` Entry ${resumeId} holds the rest (${remaining && "rows" in remaining ? remaining.rows.length : 0} row(s)); preview_undo it to continue.` : "";
+    throw new UncertainOutcomeError(
+      `${status === "undo_uncertain" ? "UNCERTAIN" : "PARTIAL"} UNDO: ${note} Entry ${id} is marked ${status}; get_undo_entry shows exactly which IDs were reversed.${resumeHint} Check YNAB before doing anything else.`,
+    );
   }
 
   const auditId = crypto.randomUUID();
@@ -186,17 +254,24 @@ async function executeUndo(s: WriteServices, input: { entry_id: string; expected
   const audit: JournalInput = {
     budget_id: entry.budget_id,
     tool,
-    summary: `Undid: ${entry.summary}`.slice(0, 1000),
+    summary: `Undid: ${entry.summary}`,
     undo,
     note: `Reverses entry ${id}.${proposal.warnings.length ? ` ${proposal.warnings.join(" ")}` : ""}`,
-    after: responses.map((r) => (r as { data?: unknown }).data ?? null),
+    after: responses.map((r) => (r as { data?: unknown } | null)?.data ?? null),
   };
-  completeUndo(s.sql, s.owner, s.now(), id, auditId, audit);
+  try {
+    completeUndo(s.sql, s.owner, s.now(), id, auditId, audit);
+  } catch (error) {
+    throw new Error(
+      `The undo was applied and confirmed by YNAB, but recording it failed (${describeError(error)}). Entry ${id} stays reserved so it cannot be undone twice; check YNAB.`,
+    );
+  }
   return {
     undone: true,
     entry_id: id,
     description: proposal.description,
     requests_sent: proposal.requests.length,
+    verified: true,
     audit_entry_id: auditId,
     audit_undo_tool: undo ? (DESTRUCTIVE_UNDO_TYPES.has(undo.type) ? "undo_create_by_delete" : "undo_operation") : null,
     warnings: proposal.warnings,
@@ -204,9 +279,17 @@ async function executeUndo(s: WriteServices, input: { entry_id: string; expected
   };
 }
 
+function fingerprintInput(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new InputError("expected_fingerprint is required: call preview_undo first and pass the expected_fingerprint it returns.");
+  }
+  return value;
+}
+
 const undoInput = object({
   entry_id: id("Entry ID from list_undo_history or a write's undo_entry_id."),
-  expected_fingerprint: string({ description: "Fingerprint from preview_undo; the undo runs only if it still matches." }).optional(),
+  budget_id: budgetIdWrite(),
+  expected_fingerprint: string({ description: "expected_fingerprint from preview_undo; the undo runs only if it still matches.", pattern: "^[0-9a-f]{64}$" }),
 });
 
 export const undoOperation = defineMutation({

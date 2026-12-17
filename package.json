@@ -2,7 +2,7 @@
   "name": "executor-ynab-mcp",
   "version": "0.1.0",
   "private": true,
-  "description": "YNAB tools for Executor (executor.sh): exact-ID writes, exact decimal money math, dry-run previews and an undo journal in app SQLite.",
+  "description": "YNAB tools for Executor (executor.sh): exact-ID writes, exact decimal money math, preview-then-execute writes and an undo journal in app SQLite.",
   "license": "MIT",
   "type": "module",
   "scripts": {

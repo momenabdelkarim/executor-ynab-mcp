@@ -1,7 +1,8 @@
 /**
  * The undo journal, kept in this app's own SQLite database (never on a local disk). Each write
  * records what it changed and how to reverse it. Entries are partitioned by connected account,
- * bounded in size, and pruned to the newest `LIMITS.undoMaxEntries` on every insert.
+ * bounded in size (the whole row, every column, in UTF-8 bytes), and pruned to the newest
+ * `LIMITS.undoMaxEntries` on every insert.
  *
  * All functions here are synchronous: SQLite calls must never wait on the network, and
  * `sql.transaction` callbacks must not await.
@@ -11,7 +12,15 @@ import { LIMITS } from "../config.ts";
 import { InputError } from "../core/errors.ts";
 import { undoToolFor, type UndoPlan, type UndoTool } from "../undo/types.ts";
 
-export type EntryStatus = "recorded" | "undoing" | "undone" | "undo_failed" | "undo_uncertain" | "audit_only";
+export type EntryStatus =
+  | "recorded"
+  | "undoing"
+  | "undone"
+  | "undo_failed"
+  | "undo_uncertain"
+  | "audit_only"
+  /** A write whose outcome in YNAB is unknown; inspect YNAB before doing anything else. */
+  | "outcome_uncertain";
 
 export interface JournalInput {
   budget_id: string;
@@ -20,7 +29,22 @@ export interface JournalInput {
   undo: UndoPlan | null;
   before?: unknown;
   after?: unknown;
-  note?: string;
+  note?: string | undefined;
+  /** Record the entry as `outcome_uncertain` instead of `recorded`/`audit_only`. */
+  uncertain?: boolean;
+}
+
+/** How far an interrupted undo got, so recovery can be inspected and resumed exactly. */
+export interface UndoProgress {
+  /** Entity IDs whose reversing request YNAB confirmed. */
+  completed: string[];
+  /** The entity whose request failed; whether it was applied is in `in_flight_outcome`. */
+  in_flight: string | null;
+  in_flight_outcome: "not_applied" | "uncertain" | "unconfirmed" | null;
+  /** Entity IDs whose request was never sent. */
+  not_sent: string[];
+  /** A new journal entry that reverses only what is left, when one could be made. */
+  resume_entry_id: string | null;
 }
 
 export interface JournalEntry {
@@ -38,6 +62,7 @@ export interface JournalEntry {
   note: string | null;
   undone_at: string | null;
   undone_by: string | null;
+  progress: UndoProgress | null;
 }
 
 type Row = {
@@ -55,10 +80,11 @@ type Row = {
   note: string | null;
   undone_at: number | null;
   undone_by: string | null;
+  undo_progress: string | null;
 };
 
 const COLUMNS =
-  "id, budget_id, tool, summary, created_at, status, undoable, undo_tool, undo_plan, before_state, after_state, note, undone_at, undone_by";
+  "id, budget_id, tool, summary, created_at, status, undoable, undo_tool, undo_plan, before_state, after_state, note, undone_at, undone_by, undo_progress";
 
 function parse(text: string | null): unknown {
   if (text === null) return null;
@@ -85,30 +111,69 @@ function toEntry(row: Row): JournalEntry {
     note: row.note,
     undone_at: row.undone_at === null ? null : new Date(row.undone_at).toISOString(),
     undone_by: row.undone_by,
+    progress: parse(row.undo_progress) as UndoProgress | null,
   };
 }
 
-function bytes(text: string | null): number {
-  return text === null ? 0 : new TextEncoder().encode(text).length;
+const encoder = new TextEncoder();
+
+export function utf8Bytes(text: string | null | undefined): number {
+  return text === null || text === undefined ? 0 : encoder.encode(text).length;
 }
 
-/** Serialize an entry, dropping snapshots (and then the undo plan) to stay within the size bound. */
-function serialize(input: JournalInput): { undo: string | null; before: string | null; after: string | null; note: string | null } {
+/** Cut text to at most `maxChars` characters without splitting a surrogate pair. */
+export function clip(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars - 1;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}…`;
+}
+
+/**
+ * Room kept free in every row for what a failed undo adds later (a longer note, up to
+ * `undoMaxNoteChars` characters of up to 4 UTF-8 bytes each, and the progress record), so the
+ * row stays within the bound for its whole life.
+ */
+export const ROW_GROWTH_RESERVE = LIMITS.undoMaxNoteChars * 4 + 8 * 1024;
+
+export interface SerializedEntry {
+  summary: string;
+  undo: string | null;
+  before: string | null;
+  after: string | null;
+  note: string | null;
+}
+
+/**
+ * Serialize an entry so the whole stored row (every text column, IDs included) stays within
+ * `LIMITS.undoMaxEntryBytes`: the note and summary are bounded first, then snapshots are dropped,
+ * then the undo plan (the entry becomes audit-only).
+ */
+export function serializeEntry(id: string, owner: string, input: JournalInput, extraBytes = ROW_GROWTH_RESERVE): SerializedEntry {
+  const limit = LIMITS.undoMaxEntryBytes;
+  const summary = clip(input.summary, 1000);
   let undo = input.undo ? JSON.stringify(input.undo) : null;
   let before = input.before === undefined ? null : JSON.stringify(input.before);
   let after = input.after === undefined ? null : JSON.stringify(input.after);
-  const notes = input.note ? [input.note] : [];
-  const limit = LIMITS.undoMaxEntryBytes;
-  if (bytes(undo) + bytes(before) + bytes(after) > limit) {
+  const notes = input.note ? [clip(input.note, LIMITS.undoMaxNoteChars - 200)] : [];
+  // Fixed columns: IDs, tool, status, undo tool and timestamps, with room to spare.
+  const fixed = utf8Bytes(id) + utf8Bytes(owner) + utf8Bytes(input.budget_id) + utf8Bytes(input.tool) + utf8Bytes(summary) + 256 + extraBytes;
+  const total = () => fixed + utf8Bytes(undo) + utf8Bytes(before) + utf8Bytes(after) + utf8Bytes(notes.join(" "));
+  if (total() > limit) {
     before = null;
     after = null;
     notes.push("Before/after snapshots were dropped to keep the entry small.");
   }
-  if (bytes(undo) > limit) {
+  if (total() > limit) {
     undo = null;
     notes.push("The undo plan was too large to keep; this entry is audit-only.");
   }
-  return { undo, before, after, note: notes.length > 0 ? notes.join(" ") : null };
+  let note = notes.length > 0 ? notes.join(" ") : null;
+  while (note !== null && fixed + utf8Bytes(undo) + utf8Bytes(before) + utf8Bytes(after) + utf8Bytes(note) > limit) {
+    note = clip(note, Math.floor(note.length / 2));
+  }
+  return { summary, undo, before, after, note };
 }
 
 /**
@@ -116,8 +181,9 @@ function serialize(input: JournalInput): { undo: string | null; before: string |
  * Call it inside `sql.transaction((tx) => recordEntry(tx, ...))`.
  */
 export function recordEntry(tx: SqlTransaction, owner: string, now: number, id: string, input: JournalInput): string {
-  const data = serialize(input);
+  const data = serializeEntry(id, owner, input);
   const undoable = data.undo !== null && input.undo !== null;
+  const status: EntryStatus = input.uncertain ? "outcome_uncertain" : undoable ? "recorded" : "audit_only";
   tx.exec(
     `INSERT INTO undo_journal (id, owner, budget_id, tool, summary, created_at, status, undoable, undo_tool, undo_plan, before_state, after_state, note)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -125,9 +191,9 @@ export function recordEntry(tx: SqlTransaction, owner: string, now: number, id: 
     owner,
     input.budget_id,
     input.tool,
-    input.summary.slice(0, 1000),
+    data.summary,
     now,
-    undoable ? "recorded" : "audit_only",
+    status,
     undoable ? 1 : 0,
     undoable && input.undo ? undoToolFor(input.undo) : null,
     undoable ? data.undo : null,
@@ -212,15 +278,30 @@ export function completeUndo(sql: Sql, owner: string, now: number, id: string, a
   });
 }
 
-/** Mark an undo that failed after it may have changed YNAB. */
-export function failUndo(sql: Sql, owner: string, id: string, status: "undo_failed" | "undo_uncertain", note: string): void {
+/**
+ * Mark an undo that failed after it may have changed YNAB, with exactly how far it got and, when
+ * one could be made, a new entry that reverses only what is left. One transaction.
+ */
+export function failUndo(
+  sql: Sql,
+  owner: string,
+  now: number,
+  id: string,
+  status: "undo_failed" | "undo_uncertain",
+  note: string,
+  progress: UndoProgress | null = null,
+  resume: { id: string; input: JournalInput } | null = null,
+): void {
   sql.transaction((tx) => {
     tx.exec(
-      `UPDATE undo_journal SET status = ?, note = COALESCE(note || ' ', '') || ? WHERE owner = ? AND id = ? AND status = 'undoing'`,
+      `UPDATE undo_journal SET status = ?, note = substr(COALESCE(note || ' ', '') || ?, 1, ?), undo_progress = ? WHERE owner = ? AND id = ? AND status = 'undoing'`,
       status,
-      note.slice(0, 1000),
+      clip(note, LIMITS.undoMaxNoteChars),
+      LIMITS.undoMaxNoteChars,
+      progress ? JSON.stringify(progress) : null,
       owner,
       id,
     );
+    if (resume) recordEntry(tx, owner, now, resume.id, resume.input);
   });
 }

@@ -183,15 +183,25 @@ export function boundedText(value: unknown, field: string, max: number): string 
   return value;
 }
 
-/** A payee name for a new or matched payee. Transfer payee names are refused. */
-export function payeeName(value: unknown, field = "payee_name"): string | undefined {
-  const name = boundedText(value, field, 200);
-  if (name === null || name === undefined) return undefined;
-  if (name.trim() === "") throw new InputError(`${field} must not be blank.`);
-  if (/^transfer\s*:/i.test(name.trim())) {
-    throw new SafetyError(`${field} must not name a transfer payee. Use transfer_account_id with the exact account ID instead.`);
+/**
+ * Transaction and scheduled transaction writes name their payee by exact ID only. YNAB resolves a
+ * `payee_name` by rename rules, then by an existing payee with that name, then by creating one, so
+ * a name could silently attach a transaction to the wrong payee. A brand-new payee is created
+ * explicitly with create_payee first, and its ID is used here.
+ */
+export function refusePayeeName(input: object, at: string): void {
+  if ((input as Record<string, unknown>)["payee_name"] !== undefined) {
+    throw new InputError(
+      `${at}: payee_name is not accepted; writes take exact IDs only. Use payee_id (find it with search_payees), or create a new payee with create_payee and use its payee_id. For a transfer use transfer_account_id.`,
+    );
   }
-  return name;
+}
+
+/** A strict boolean: `true` or `false`, never a string such as "false". */
+export function strictBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new InputError(`${field} must be true or false (a JSON boolean, not a string).`);
+  return value;
 }
 
 export const CLEARED_STATUSES = ["cleared", "uncleared", "reconciled"] as const;
@@ -250,15 +260,30 @@ export function serverKnowledge(value: unknown): number | undefined {
   return value;
 }
 
-/** Refuse `dry_run` together with `preview_token`. */
-export function previewMode(input: { dry_run?: boolean | undefined; preview_token?: string | undefined }): "dry_run" | "execute_preview" | "direct" {
-  if (input.dry_run && input.preview_token) throw new InputError("Pass dry_run or preview_token, not both.");
-  if (input.dry_run) return "dry_run";
-  if (input.preview_token !== undefined) {
-    if (typeof input.preview_token !== "string" || !/^[0-9a-f]{64}$/.test(input.preview_token)) {
-      throw new InputError("preview_token must be the token returned by a dry run of this same tool.");
-    }
-    return "execute_preview";
+export const WRITE_MODES = ["preview", "execute"] as const;
+export type WriteMode = (typeof WRITE_MODES)[number];
+
+/**
+ * The execution intent of a routine write, which must be explicit: `mode: "preview"` computes and
+ * stores a single-use preview and changes nothing; `mode: "execute"` sends the write, and only
+ * with the `preview_token` of a matching preview. There is no default, so a misspelt or dropped
+ * field can never turn a preview into a real write.
+ */
+export function writeMode(input: { mode?: unknown; preview_token?: unknown }): WriteMode {
+  const mode = input.mode;
+  if (mode === undefined) {
+    throw new InputError('mode is required: "preview" to see exactly what would be written, then "execute" with the preview_token it returns.');
   }
-  return "direct";
+  if (mode !== "preview" && mode !== "execute") throw new InputError('mode must be "preview" or "execute".');
+  if (mode === "preview") {
+    if (input.preview_token !== undefined) throw new InputError('mode "preview" takes no preview_token; pass the token with mode "execute".');
+    return "preview";
+  }
+  if (input.preview_token === undefined) {
+    throw new InputError('mode "execute" needs the preview_token from a mode "preview" call of this same tool with the same arguments.');
+  }
+  if (typeof input.preview_token !== "string" || !/^[0-9a-f]{64}$/.test(input.preview_token)) {
+    throw new InputError("preview_token must be the token returned by a preview of this same tool.");
+  }
+  return "execute";
 }

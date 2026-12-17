@@ -3,8 +3,14 @@
  * state. Anything changed since the original write is a conflict, and a plan with conflicts is
  * never sent: the undo refuses rather than overwrite a newer edit. Only GET requests happen here,
  * so previews can run it from a read-only query.
+ *
+ * Reads are batched (one plan-wide transaction list, one month read) so a full batch of
+ * `LIMITS.maxBatchSize` rows plus its writes fits inside one call's request budget. Every request
+ * comes with the entity it acts on (`targets`) and a check of YNAB's answer (`checkResponse`), so an
+ * undo is marked done only when each answer confirms it, and an interrupted one can say exactly
+ * which entities were reversed.
  */
-import { fingerprint } from "../core/canonical.ts";
+import { canonicalJson, fingerprint } from "../core/canonical.ts";
 import { YnabApiError } from "../core/errors.ts";
 import { addDays, todayUtc } from "../core/validate.ts";
 import type { Services } from "../services.ts";
@@ -12,8 +18,8 @@ import type { JournalEntry } from "../store/journal.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { scheduledMismatches } from "../ynab/scheduled.ts";
-import { fieldMismatches } from "../ynab/transactions.ts";
-import type { Transaction } from "../ynab/types.ts";
+import { fieldMismatches, readForUndo } from "../ynab/transactions.ts";
+import type { Category, CategoryGroup, Payee, ScheduledTransaction, Transaction } from "../ynab/types.ts";
 import type { PlannedRequest } from "../tools/write.ts";
 import { undoToolFor, type UndoPlan, type UndoTool } from "./types.ts";
 
@@ -22,12 +28,16 @@ export interface UndoProposal {
   undo_tool: UndoTool;
   /** Requests that would reverse the entry, sent in order. */
   requests: PlannedRequest[];
+  /** The entity IDs each request acts on, in request order. */
+  targets: string[][];
   /** Why the undo cannot run as planned. Non-empty means it will be refused. */
   conflicts: string[];
   warnings: string[];
   /** Binds a preview to exactly these requests and the state they were computed from. */
   fingerprint: string;
   description: string;
+  /** Check YNAB's answer to request `index`; mismatches mean the undo is not confirmed. */
+  checkResponse: (index: number, response: unknown) => string[];
 }
 
 async function getOrNull<T>(load: () => Promise<T>): Promise<T | null> {
@@ -39,11 +49,25 @@ async function getOrNull<T>(load: () => Promise<T>): Promise<T | null> {
   }
 }
 
-function compareKeys(expected: Record<string, unknown>, actual: Record<string, unknown>, label: string): string[] {
+function compareKeys(expected: Record<string, unknown>, actual: Record<string, unknown>, label: string, suffix: string): string[] {
   return Object.entries(expected)
-    .filter(([key, value]) => value !== undefined && (actual[key] ?? null) !== (value ?? null))
-    .map(([key, value]) => `${label}: ${key} is now ${JSON.stringify(actual[key] ?? null)}, expected ${JSON.stringify(value ?? null)} (changed since the original write)`);
+    .filter(([key, value]) => value !== undefined && canonicalJson(actual[key] ?? null) !== canonicalJson(value ?? null))
+    .map(([key, value]) => `${label}: ${key} is ${JSON.stringify(actual[key] ?? null)}, expected ${JSON.stringify(value ?? null)}${suffix}`);
 }
+
+function dataField<T>(response: unknown, key: string): T | null {
+  const data = (response as { data?: Record<string, unknown> } | null)?.data;
+  const value = data?.[key];
+  return value && typeof value === "object" ? (value as T) : null;
+}
+
+/** Transactions a POST response created, for journaling a recreated transaction. */
+export function createdTransactions(response: unknown): Transaction[] {
+  const data = (response as { data?: { transaction?: Transaction; transactions?: Transaction[] } } | null)?.data;
+  return data?.transactions ?? (data?.transaction ? [data.transaction] : []);
+}
+
+const NOT_CONFIRMED = (what: string) => [`YNAB's response does not confirm ${what}`];
 
 /** Read current state and build the reversing requests for an entry. */
 export async function proposeUndo(s: Services, entry: JournalEntry): Promise<UndoProposal> {
@@ -52,7 +76,18 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
   const conflicts: string[] = [];
   const warnings: string[] = [];
   const requests: PlannedRequest[] = [];
+  const targets: string[][] = [];
+  const checks: Array<(response: unknown) => string[]> = [];
   const state: unknown[] = [];
+  const add = (request: PlannedRequest, ids: string[], check: (response: unknown) => string[]) => {
+    requests.push(request);
+    targets.push(ids);
+    checks.push(check);
+  };
+  const checkResponse = (index: number, response: unknown) => {
+    const check = checks[index];
+    return check ? check(response) : ["no check is defined for this request"];
+  };
   if (entry.status !== "recorded" || !plan) {
     const reason =
       entry.status === "undone"
@@ -61,39 +96,64 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
           ? "it is a record only (YNAB's API cannot reverse this kind of change)"
           : entry.status === "undoing"
             ? "another undo of it is in progress"
-            : `its status is ${entry.status}`;
-    return { entry_id: entry.id, undo_tool: plan ? undoToolFor(plan) : "undo_operation", requests, conflicts: [`Entry ${entry.id} cannot be undone: ${reason}.`], warnings, fingerprint: "", description: entry.summary };
+            : entry.status === "outcome_uncertain"
+              ? "the original write's outcome is uncertain; inspect YNAB and fix it with the update tools"
+              : `its status is ${entry.status}`;
+    return {
+      entry_id: entry.id,
+      undo_tool: plan ? undoToolFor(plan) : "undo_operation",
+      requests,
+      targets,
+      conflicts: [`Entry ${entry.id} cannot be undone: ${reason}.`],
+      warnings,
+      fingerprint: "",
+      description: entry.summary,
+      checkResponse,
+    };
   }
   const today = todayUtc(s.now());
   let description = "";
 
   switch (plan.type) {
     case "restore_transactions": {
+      const ids = plan.rows.map((row) => row.id);
+      const current = await readForUndo(s.ynab, budgetId, ids, plan.rows.map((row) => row.expected.date ?? row.restore.date), s.now());
       const patch: Array<Record<string, unknown>> = [];
       for (const row of plan.rows) {
-        const current = await getOrNull(() => api.getTransaction(s.ynab, budgetId, row.id));
-        state.push(current);
-        if (!current || current.deleted) {
+        const now = current.get(row.id) ?? null;
+        state.push(now);
+        if (!now || now.deleted) {
           conflicts.push(`Transaction ${row.id} no longer exists.`);
           continue;
         }
-        conflicts.push(...fieldMismatches(row.expected, current).map((m) => `${m} (changed since the original write)`));
+        conflicts.push(...fieldMismatches(row.expected, now).map((m) => `${m} (changed since the original write)`));
         patch.push({ id: row.id, ...row.restore });
       }
-      requests.push({ method: "PATCH", path: ynabPath`/plans/${budgetId}/transactions`, body: { transactions: patch } });
+      add({ method: "PATCH", path: ynabPath`/plans/${budgetId}/transactions`, body: { transactions: patch } }, ids, (response) => {
+        const returned = new Map(createdTransactions(response).map((t) => [t.id, t] as const));
+        return plan.rows.flatMap((row) => {
+          const actual = returned.get(row.id);
+          return actual ? fieldMismatches(row.restore, actual) : NOT_CONFIRMED(`that transaction ${row.id} was restored`);
+        });
+      });
       description = `Restore previous values of ${plan.rows.length} transaction(s).`;
       break;
     }
     case "delete_transactions": {
+      const ids = plan.rows.map((row) => row.id);
+      const current = await readForUndo(s.ynab, budgetId, ids, plan.rows.map((row) => row.expected.date), s.now());
       for (const row of plan.rows) {
-        const current = await getOrNull(() => api.getTransaction(s.ynab, budgetId, row.id));
-        state.push(current);
-        if (!current || current.deleted) {
+        const now = current.get(row.id) ?? null;
+        state.push(now);
+        if (!now || now.deleted) {
           warnings.push(`Transaction ${row.id} is already deleted; skipped.`);
           continue;
         }
-        conflicts.push(...fieldMismatches(row.expected, current).map((m) => `${m} (edited since it was created)`));
-        requests.push({ method: "DELETE", path: ynabPath`/plans/${budgetId}/transactions/${row.id}` });
+        conflicts.push(...fieldMismatches(row.expected, now).map((m) => `${m} (edited since it was created)`));
+        add({ method: "DELETE", path: ynabPath`/plans/${budgetId}/transactions/${row.id}` }, [row.id], (response) => {
+          const deleted = dataField<Transaction>(response, "transaction");
+          return deleted && deleted.id === row.id && deleted.deleted === true ? [] : NOT_CONFIRMED(`that transaction ${row.id} was deleted`);
+        });
       }
       description = `Delete ${requests.length} transaction(s) that entry ${entry.id} created.`;
       if (requests.length === 0) conflicts.push("Every transaction this entry created is already deleted.");
@@ -103,25 +163,48 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       const current = await getOrNull(() => api.getTransaction(s.ynab, budgetId, plan.original_id));
       state.push(current);
       if (current && !current.deleted) conflicts.push(`Transaction ${plan.original_id} still exists; there is nothing to recreate.`);
-      requests.push({ method: "POST", path: ynabPath`/plans/${budgetId}/transactions`, body: { transaction: plan.body } });
+      add({ method: "POST", path: ynabPath`/plans/${budgetId}/transactions`, body: { transaction: plan.body } }, [plan.original_id], (response) => {
+        const created = createdTransactions(response);
+        if (created.length !== 1) return NOT_CONFIRMED("that the transaction was recreated");
+        const want = { account_id: plan.body.account_id, date: plan.body.date, amount: plan.body.amount };
+        return fieldMismatches(want, created[0] as Transaction);
+      });
       warnings.push("The recreated transaction gets a new ID and no bank-import link; a later import of the same bank item may need matching by hand.");
       description = `Recreate deleted transaction ${plan.original_id} (${plan.body.date}).`;
       break;
     }
     case "restore_month_categories": {
+      const byId = new Map<string, Category>();
+      if (plan.rows.length > 1) {
+        const month = await getOrNull(() => api.getMonth(s.ynab, budgetId, plan.month));
+        for (const category of month?.categories ?? []) byId.set(category.id, category);
+      }
       for (const row of plan.rows) {
-        const current = await getOrNull(() => api.getMonthCategory(s.ynab, budgetId, plan.month, row.category_id));
+        const current = byId.get(row.category_id) ?? (plan.rows.length > 1 ? null : await getOrNull(() => api.getMonthCategory(s.ynab, budgetId, plan.month, row.category_id)));
         state.push(current ? { id: current.id, budgeted: current.budgeted } : null);
         if (!current || current.deleted) {
           conflicts.push(`Category ${row.category_id} no longer exists.`);
           continue;
         }
+        if (current.budgeted === row.budgeted && current.budgeted !== row.expected_budgeted) {
+          warnings.push(`Category "${current.name}" already has its previous assigned amount in ${plan.month}; skipped.`);
+          continue;
+        }
         if (current.budgeted !== row.expected_budgeted) {
           conflicts.push(`Category "${current.name}" assigned amount in ${plan.month} is now ${current.budgeted} milliunits, expected ${row.expected_budgeted} (changed since the original write).`);
         }
-        requests.push({ method: "PATCH", path: ynabPath`/plans/${budgetId}/months/${plan.month}/categories/${row.category_id}`, body: { category: { budgeted: row.budgeted } } });
+        add(
+          { method: "PATCH", path: ynabPath`/plans/${budgetId}/months/${plan.month}/categories/${row.category_id}`, body: { category: { budgeted: row.budgeted } } },
+          [row.category_id],
+          (response) => {
+            const category = dataField<Category>(response, "category");
+            if (!category || category.id !== row.category_id) return NOT_CONFIRMED(`that category ${row.category_id} was restored`);
+            return category.budgeted === row.budgeted ? [] : [`category ${row.category_id}: assigned is ${category.budgeted}, expected ${row.budgeted} milliunits`];
+          },
+        );
       }
-      description = `Restore assigned amounts of ${plan.rows.length} categor${plan.rows.length === 1 ? "y" : "ies"} in ${plan.month}.`;
+      if (requests.length === 0 && conflicts.length === 0) conflicts.push("Every category already has its previous assigned amount; there is nothing to restore.");
+      description = `Restore assigned amounts of ${requests.length} categor${requests.length === 1 ? "y" : "ies"} in ${plan.month}.`;
       break;
     }
     case "delete_scheduled_transaction": {
@@ -129,7 +212,10 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       state.push(current);
       if (!current || current.deleted) conflicts.push(`Scheduled transaction ${plan.id} is already deleted.`);
       else conflicts.push(...scheduledMismatches(plan.expected, current).map((m) => `${m} (edited since it was created)`));
-      requests.push({ method: "DELETE", path: ynabPath`/plans/${budgetId}/scheduled_transactions/${plan.id}` });
+      add({ method: "DELETE", path: ynabPath`/plans/${budgetId}/scheduled_transactions/${plan.id}` }, [plan.id], (response) => {
+        const deleted = dataField<ScheduledTransaction>(response, "scheduled_transaction");
+        return deleted && deleted.id === plan.id && deleted.deleted === true ? [] : NOT_CONFIRMED(`that scheduled transaction ${plan.id} was deleted`);
+      });
       description = `Delete scheduled transaction ${plan.id} that entry ${entry.id} created.`;
       break;
     }
@@ -139,7 +225,11 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       if (!current || current.deleted) conflicts.push(`Scheduled transaction ${plan.id} no longer exists.`);
       else conflicts.push(...scheduledMismatches(plan.expected, current).map((m) => `${m} (changed since the original write)`));
       if (plan.restore.date < addDays(today, -1)) conflicts.push(`The previous next date ${plan.restore.date} has passed; update the scheduled transaction directly instead.`);
-      requests.push({ method: "PUT", path: ynabPath`/plans/${budgetId}/scheduled_transactions/${plan.id}`, body: { scheduled_transaction: plan.restore } });
+      add({ method: "PUT", path: ynabPath`/plans/${budgetId}/scheduled_transactions/${plan.id}`, body: { scheduled_transaction: plan.restore } }, [plan.id], (response) => {
+        const st = dataField<ScheduledTransaction>(response, "scheduled_transaction");
+        if (!st || st.id !== plan.id) return NOT_CONFIRMED(`that scheduled transaction ${plan.id} was restored`);
+        return scheduledMismatches(plan.restore, st);
+      });
       description = `Restore previous values of scheduled transaction ${plan.id}.`;
       break;
     }
@@ -148,7 +238,10 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       state.push(current);
       if (current && !current.deleted) conflicts.push(`Scheduled transaction ${plan.original_id} still exists; there is nothing to recreate.`);
       if (plan.body.date < addDays(today, -1)) conflicts.push(`Its next date ${plan.body.date} has passed; create it again with create_scheduled_transaction and a new date.`);
-      requests.push({ method: "POST", path: ynabPath`/plans/${budgetId}/scheduled_transactions`, body: { scheduled_transaction: plan.body } });
+      add({ method: "POST", path: ynabPath`/plans/${budgetId}/scheduled_transactions`, body: { scheduled_transaction: plan.body } }, [plan.original_id], (response) => {
+        const st = dataField<ScheduledTransaction>(response, "scheduled_transaction");
+        return st && typeof st.id === "string" ? scheduledMismatches(plan.body, st) : NOT_CONFIRMED("that the scheduled transaction was recreated");
+      });
       description = `Recreate deleted scheduled transaction ${plan.original_id}.`;
       break;
     }
@@ -156,8 +249,12 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       const current = await getOrNull(() => api.getPayee(s.ynab, budgetId, plan.id));
       state.push(current);
       if (!current || current.deleted) conflicts.push(`Payee ${plan.id} no longer exists.`);
-      else conflicts.push(...compareKeys(plan.expected as Record<string, unknown>, current as unknown as Record<string, unknown>, `Payee ${plan.id}`));
-      requests.push({ method: "PATCH", path: ynabPath`/plans/${budgetId}/payees/${plan.id}`, body: { payee: plan.restore } });
+      else conflicts.push(...compareKeys(plan.expected as Record<string, unknown>, current as unknown as Record<string, unknown>, `Payee ${plan.id}`, " (changed since the original write)"));
+      add({ method: "PATCH", path: ynabPath`/plans/${budgetId}/payees/${plan.id}`, body: { payee: plan.restore } }, [plan.id], (response) => {
+        const payee = dataField<Payee>(response, "payee");
+        if (!payee || payee.id !== plan.id) return NOT_CONFIRMED(`that payee ${plan.id} was restored`);
+        return compareKeys(plan.restore as Record<string, unknown>, payee as unknown as Record<string, unknown>, `Payee ${plan.id}`, "");
+      });
       description = `Restore payee ${plan.id} (${Object.keys(plan.restore).join(", ")}).`;
       break;
     }
@@ -165,8 +262,12 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       const current = await getOrNull(() => api.getCategory(s.ynab, budgetId, plan.id));
       state.push(current ? { id: current.id, name: current.name, note: current.note ?? null, category_group_id: current.category_group_id } : null);
       if (!current || current.deleted) conflicts.push(`Category ${plan.id} no longer exists.`);
-      else conflicts.push(...compareKeys(plan.expected, current as unknown as Record<string, unknown>, `Category ${plan.id}`));
-      requests.push({ method: "PATCH", path: ynabPath`/plans/${budgetId}/categories/${plan.id}`, body: { category: plan.restore } });
+      else conflicts.push(...compareKeys(plan.expected, current as unknown as Record<string, unknown>, `Category ${plan.id}`, " (changed since the original write)"));
+      add({ method: "PATCH", path: ynabPath`/plans/${budgetId}/categories/${plan.id}`, body: { category: plan.restore } }, [plan.id], (response) => {
+        const category = dataField<Category>(response, "category");
+        if (!category || category.id !== plan.id) return NOT_CONFIRMED(`that category ${plan.id} was restored`);
+        return compareKeys(plan.restore, category as unknown as Record<string, unknown>, `Category ${plan.id}`, "");
+      });
       description = `Restore category ${plan.id} (${Object.keys(plan.restore).join(", ")}).`;
       break;
     }
@@ -176,18 +277,32 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       state.push(current ? { id: current.id, name: current.name } : null);
       if (!current || current.deleted) conflicts.push(`Category group ${plan.id} no longer exists.`);
       else if (current.name !== plan.expected.name) conflicts.push(`Category group ${plan.id} is now named "${current.name}", expected "${plan.expected.name}" (changed since the original write).`);
-      requests.push({ method: "PATCH", path: ynabPath`/plans/${budgetId}/category_groups/${plan.id}`, body: { category_group: plan.restore } });
+      add({ method: "PATCH", path: ynabPath`/plans/${budgetId}/category_groups/${plan.id}`, body: { category_group: plan.restore } }, [plan.id], (response) => {
+        const group = dataField<CategoryGroup>(response, "category_group");
+        if (!group || group.id !== plan.id) return NOT_CONFIRMED(`that category group ${plan.id} was renamed back`);
+        return group.name === plan.restore.name ? [] : [`category group ${plan.id}: name is "${group.name}", expected "${plan.restore.name}"`];
+      });
       description = `Rename category group ${plan.id} back to "${plan.restore.name}".`;
       break;
     }
   }
 
-  const fp = await fingerprint({ entry_id: entry.id, owner: s.owner, requests, state });
-  return { entry_id: entry.id, undo_tool: undoToolFor(plan), requests, conflicts, warnings, fingerprint: fp, description };
+  const fp = await fingerprint({ entry_id: entry.id, owner: s.owner, budget_id: budgetId, requests, state });
+  return { entry_id: entry.id, undo_tool: undoToolFor(plan), requests, targets, conflicts, warnings, fingerprint: fp, description, checkResponse };
 }
 
-/** Transactions a POST response created, for journaling a recreated transaction. */
-export function createdTransactions(response: unknown): Transaction[] {
-  const data = (response as { data?: { transaction?: Transaction; transactions?: Transaction[] } }).data;
-  return data?.transactions ?? (data?.transaction ? [data.transaction] : []);
+/**
+ * The part of an undo plan still to do after an interrupted undo, keeping only rows whose
+ * entity ID is in `remaining`. Null for plans that are one request (nothing to split).
+ */
+export function remainingPlan(plan: UndoPlan, remaining: ReadonlySet<string>): UndoPlan | null {
+  if (plan.type === "delete_transactions") {
+    const rows = plan.rows.filter((row) => remaining.has(row.id));
+    return rows.length > 0 ? { ...plan, rows } : null;
+  }
+  if (plan.type === "restore_month_categories") {
+    const rows = plan.rows.filter((row) => remaining.has(row.category_id));
+    return rows.length > 0 ? { ...plan, rows } : null;
+  }
+  return null;
 }

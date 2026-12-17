@@ -1,15 +1,15 @@
 /** Category and category group tools, including month assignments and moving money. */
-import { boolean, object, string } from "apps";
-import { InputError, SafetyError } from "../core/errors.ts";
+import { InputError, SafetyError, describeError } from "../core/errors.ts";
 import { formatMilliunits, toMilliunits } from "../core/money.ts";
-import { boundedText, exactId, isoDate, readBudgetId, readMonth, serverKnowledge, writeBudgetId, writeMonth } from "../core/validate.ts";
+import { boundedText, exactId, isoDate, readBudgetId, readMonth, serverKnowledge, strictBoolean, writeBudgetId, writeMonth } from "../core/validate.ts";
+import type { JournalInput } from "../store/journal.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { describeAmount, formatCategory, formatCategoryGroup } from "../ynab/format.ts";
 import type { Category, CategoryGroup } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
-import { amount, budgetIdRead, budgetIdWrite, enumOf, id, lastKnowledge, month, nullableText, previewFields, text, typed } from "./schemas.ts";
-import { runWrite, type PlannedRequest } from "./write.ts";
+import { amount, boolean, budgetIdRead, budgetIdWrite, enumOf, id, lastKnowledge, month, nullableText, object, string, text, typed, writeInput } from "./schemas.ts";
+import { runWrite, send, type PlannedRequest, type Recovery, type StepFailure } from "./write.ts";
 
 export const listCategories = defineQuery({
   name: "list_categories",
@@ -95,13 +95,12 @@ export const updateMonthCategory = defineMutation({
   name: "update_month_category",
   title: "Set a category's assigned amount for a month",
   description:
-    "Set the assigned (budgeted) amount of one category in one exact month to an absolute value. Reads the current value first, journals it for undo, and supports dry_run/preview_token.",
-  input: object({
+    "Set the assigned (budgeted) amount of one category in one exact month to an absolute value. Reads the current value first, journals it for undo. Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     month: month("Exact plan month (\"current\" is refused on writes)."),
     category_id: id("Exact category UUID."),
     budgeted: amount("New assigned amount for the month (absolute, not a change)."),
-    ...previewFields,
   }),
   idempotent: true,
   run: async (s, input) => {
@@ -120,7 +119,7 @@ export const updateMonthCategory = defineMutation({
       budget_id: budgetId,
       summary: `Set "${before.name}" assigned for ${monthValue} from ${describeAmount(before.budgeted, digits, currency.iso_code)} to ${describeAmount(budgeted, digits, currency.iso_code)}.`,
       requests: [{ method: "PATCH", path: ynabPath`/plans/${budgetId}/months/${monthValue}/categories/${categoryId}`, body: { category: { budgeted } } }],
-      state: { category_id: categoryId, month: monthValue, budgeted: before.budgeted },
+      state: { category_id: categoryId, month: monthValue, budgeted: before.budgeted, balance: before.balance },
       details: {
         category_name: before.name,
         budgeted_before: formatMilliunits(before.budgeted, digits),
@@ -131,7 +130,10 @@ export const updateMonthCategory = defineMutation({
       finish: ([response]) => ({ category: formatCategory((response as { data: { category: Category } }).data.category, digits) }),
       verify: (result) => {
         const after = result.category as { budgeted_milliunits: number };
-        return after.budgeted_milliunits === budgeted ? [] : [`assigned is ${after.budgeted_milliunits}, expected ${budgeted} milliunits`];
+        const issues: string[] = [];
+        if ((result.category as { id: string }).id !== categoryId) issues.push(`category id is ${(result.category as { id: string }).id}, expected ${categoryId}`);
+        if (after.budgeted_milliunits !== budgeted) issues.push(`assigned is ${after.budgeted_milliunits}, expected ${budgeted} milliunits`);
+        return issues;
       },
       journal: () => ({
         budget_id: budgetId,
@@ -149,15 +151,14 @@ export const moveCategoryBudget = defineMutation({
   name: "move_category_budget",
   title: "Move money between categories",
   description:
-    "Move an assigned amount from one category to another in one exact month: reads both categories, then sets the source lower and the destination higher (two writes). If the second write fails, the first is reversed. Refuses to overspend the source unless allow_overspend. Journaled for undo; supports dry_run/preview_token.",
-  input: object({
+    "Move an assigned amount from one category to another in one exact month: reads both categories, then sets the source lower and the destination higher (two writes). If the second write fails, both categories are read again and the first write is reversed only when that read proves the second did not take effect. Refuses to overspend the source unless allow_overspend: true. Journaled for undo; preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     month: month("Exact plan month (\"current\" is refused on writes)."),
     from_category_id: id("Exact UUID of the category to take money from."),
     to_category_id: id("Exact UUID of the category to give money to."),
     amount: amount("Amount to move (positive)."),
     allow_overspend: boolean({ description: "Allow the source category's available balance to go negative." }).optional(),
-    ...previewFields,
   }),
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
@@ -165,6 +166,7 @@ export const moveCategoryBudget = defineMutation({
     const fromId = exactId("category", input.from_category_id, "from_category_id");
     const toId = exactId("category", input.to_category_id, "to_category_id");
     if (fromId === toId) throw new InputError("from_category_id and to_category_id must differ.");
+    const allowOverspend = strictBoolean(input.allow_overspend, "allow_overspend") === true;
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
     const moved = toMilliunits(input.amount, digits, { field: "amount", allowNegative: false, allowZero: false });
@@ -174,7 +176,7 @@ export const moveCategoryBudget = defineMutation({
     ]);
     assertAssignable(from, "from_category_id");
     assertAssignable(to, "to_category_id");
-    if (from.balance - moved < 0 && input.allow_overspend !== true) {
+    if (from.balance - moved < 0 && !allowOverspend) {
       throw new SafetyError(
         `"${from.name}" has ${formatMilliunits(from.balance, digits)} available; moving ${formatMilliunits(moved, digits)} would overspend it. Pass allow_overspend: true to do it anyway.`,
       );
@@ -190,38 +192,127 @@ export const moveCategoryBudget = defineMutation({
       { method: "PATCH", path: toPath, body: { category: { budgeted: toAfter } } },
     ];
     const label = describeAmount(moved, digits, currency.iso_code);
+    const before = { from: { id: fromId, budgeted: from.budgeted, balance: from.balance }, to: { id: toId, budgeted: to.budgeted, balance: to.balance } };
+    const restoreSource = {
+      type: "restore_month_categories" as const,
+      month: monthValue,
+      rows: [{ category_id: fromId, budgeted: from.budgeted, expected_budgeted: fromAfter }],
+    };
+
+    /**
+     * A step failed. Read both categories again and decide from what YNAB now shows. The source is
+     * put back only when the destination still has exactly its old assigned amount, which proves
+     * the second write did not take effect; any other value means someone else changed it, and
+     * nothing is touched.
+     */
+    const recover = async (failure: StepFailure): Promise<Recovery> => {
+      const [fromNow, toNow] = await Promise.all([
+        api.getMonthCategory(s.ynab, budgetId, monthValue, fromId),
+        api.getMonthCategory(s.ynab, budgetId, monthValue, toId),
+      ]);
+      const observed = {
+        from: { id: fromId, budgeted: fromNow.budgeted, balance: fromNow.balance },
+        to: { id: toId, budgeted: toNow.budgeted, balance: toNow.balance },
+      };
+      const sourceState = fromNow.budgeted === fromAfter ? "applied" : fromNow.budgeted === from.budgeted ? "unchanged" : "other";
+      const destinationState = toNow.budgeted === toAfter ? "applied" : toNow.budgeted === to.budgeted ? "unchanged" : "other";
+      const failed = describeError(failure.error);
+      const facts = `Observed after the failure: "${from.name}" assigned ${formatMilliunits(fromNow.budgeted, digits)}, "${to.name}" assigned ${formatMilliunits(toNow.budgeted, digits)}.`;
+
+      if (sourceState === "applied" && destinationState === "applied") {
+        return {
+          kind: "applied",
+          responses: [{ data: { category: fromNow } }, { data: { category: toNow } }],
+          note: `A step reported an error (${failed}), but reading both categories again shows the whole move was applied.`,
+        };
+      }
+      if (sourceState === "unchanged" && destinationState === "unchanged" && failure.completed === 0) {
+        return { kind: "failed", uncertain: false, journal: null, message: `The move failed (${failed}). Reading both categories again shows nothing changed.` };
+      }
+      if (sourceState === "applied" && destinationState === "unchanged") {
+        // The destination proves the second write did not take effect: put the source back.
+        const journalFor = (outcome: string, undo: typeof restoreSource | null, after: unknown): JournalInput => ({
+          budget_id: budgetId,
+          tool: "move_category_budget",
+          summary: `PARTIAL move: "${from.name}" was lowered by ${label} for ${monthValue} but "${to.name}" was not raised; ${outcome}.`,
+          undo,
+          before,
+          after,
+          note: `Second write failed: ${failed}. ${facts}`,
+        });
+        try {
+          const response = await send(s, { method: "PATCH", path: fromPath, body: { category: { budgeted: from.budgeted } } });
+          const restored = (response as { data?: { category?: Category } } | null)?.data?.category;
+          if (restored?.id === fromId && restored.budgeted === from.budgeted) {
+            const after = { from: { id: fromId, budgeted: restored.budgeted, balance: restored.balance }, to: observed.to };
+            return {
+              kind: "failed",
+              uncertain: false,
+              journal: journalFor("the source was put back", null, after),
+              message: `The move failed: "${from.name}" was lowered but raising "${to.name}" failed (${failed}). Reading both again proved "${to.name}" was unchanged, so "${from.name}" was put back to ${formatMilliunits(from.budgeted, digits)}. Net effect: nothing moved.`,
+            };
+          }
+          return {
+            kind: "failed",
+            uncertain: true,
+            // Undoable: the undo re-reads the source and skips it if it is already back.
+            journal: journalFor("putting the source back could not be confirmed; check it, then undo this entry if it is still lowered", restoreSource, observed),
+            message: `PARTIAL MOVE: "${from.name}" was lowered by ${label} but "${to.name}" was not raised. Putting "${from.name}" back returned an unexpected result, so it may not have been applied. Check "${from.name}" before doing anything else.`,
+          };
+        } catch (compensationError) {
+          return {
+            kind: "failed",
+            uncertain: true,
+            journal: journalFor("putting the source back failed; undo this entry to restore it", restoreSource, observed),
+            message: `PARTIAL MOVE: "${from.name}" was lowered by ${label} for ${monthValue} but "${to.name}" was not raised, and putting "${from.name}" back also failed (${describeError(compensationError)}). Undo the journal entry to restore it, after checking its current value.`,
+          };
+        }
+      }
+      // Anything else means YNAB shows values this move did not produce: touch nothing.
+      return {
+        kind: "failed",
+        uncertain: true,
+        journal: {
+          budget_id: budgetId,
+          tool: "move_category_budget",
+          summary: `UNCERTAIN move of ${label} from "${from.name}" to "${to.name}" for ${monthValue}.`,
+          undo: null,
+          uncertain: true,
+          before,
+          after: observed,
+          note: `Step ${failure.completed + 1} failed: ${failed}. ${facts} These values were not produced by this move alone, so nothing was reversed.`,
+        },
+        message: `The move failed part way (${failed}), and the categories now hold values this move did not produce (${facts}). Nothing was reversed. Inspect both categories in YNAB before changing anything.`,
+      };
+    };
+
     return runWrite(s, input, {
       tool: "move_category_budget",
       budget_id: budgetId,
       summary: `Move ${label} from "${from.name}" to "${to.name}" for ${monthValue}.`,
       requests,
-      state: { month: monthValue, from: { id: fromId, budgeted: from.budgeted }, to: { id: toId, budgeted: to.budgeted } },
+      state: { month: monthValue, ...before },
+      safety: { allow_overspend: allowOverspend },
       details: {
         from: { name: from.name, assigned_before: formatMilliunits(from.budgeted, digits), assigned_after: formatMilliunits(fromAfter, digits), available_after: formatMilliunits(from.balance - moved, digits) },
         to: { name: to.name, assigned_before: formatMilliunits(to.budgeted, digits), assigned_after: formatMilliunits(toAfter, digits), available_after: formatMilliunits(to.balance + moved, digits) },
       },
+      warnings: from.balance - moved < 0 ? [`"${from.name}" will be overspent by ${formatMilliunits(-(from.balance - moved), digits)}.`] : [],
       finish: (responses) => {
         const [a, b] = responses.map((r) => (r as { data: { category: Category } }).data.category);
         return { from: formatCategory(a as Category, digits), to: formatCategory(b as Category, digits) };
       },
       verify: (result) => {
         const issues: string[] = [];
-        const a = result.from as { budgeted_milliunits: number };
-        const b = result.to as { budgeted_milliunits: number };
+        const a = result.from as { id: string; budgeted_milliunits: number };
+        const b = result.to as { id: string; budgeted_milliunits: number };
+        if (a.id !== fromId) issues.push(`source id is ${a.id}, expected ${fromId}`);
+        if (b.id !== toId) issues.push(`destination id is ${b.id}, expected ${toId}`);
         if (a.budgeted_milliunits !== fromAfter) issues.push(`source assigned is ${a.budgeted_milliunits}, expected ${fromAfter}`);
         if (b.budgeted_milliunits !== toAfter) issues.push(`destination assigned is ${b.budgeted_milliunits}, expected ${toAfter}`);
         return issues;
       },
-      compensate: (completed) => (completed === 1 ? [{ method: "PATCH", path: fromPath, body: { category: { budgeted: from.budgeted } } }] : []),
-      journalPartial: (completed) =>
-        completed === 1
-          ? {
-              budget_id: budgetId,
-              tool: "move_category_budget",
-              summary: `PARTIAL move: "${from.name}" was lowered by ${label} for ${monthValue} but "${to.name}" was not raised.`,
-              undo: { type: "restore_month_categories", month: monthValue, rows: [{ category_id: fromId, budgeted: from.budgeted, expected_budgeted: fromAfter }] },
-            }
-          : null,
+      recover,
       journal: () => ({
         budget_id: budgetId,
         tool: "move_category_budget",
@@ -234,7 +325,7 @@ export const moveCategoryBudget = defineMutation({
             { category_id: toId, budgeted: to.budgeted, expected_budgeted: toAfter },
           ],
         },
-        before: { from: { id: fromId, budgeted: from.budgeted }, to: { id: toId, budgeted: to.budgeted } },
+        before,
         after: { from: { id: fromId, budgeted: fromAfter }, to: { id: toId, budgeted: toAfter } },
       }),
     });
@@ -275,14 +366,13 @@ function goalBody(input: GoalInput, digits: number): api.SaveCategoryBody {
 export const createCategory = defineMutation({
   name: "create_category",
   title: "Create category",
-  description: "Create a category in an exact category group, optionally with a target (goal). Journaled for audit (the API cannot delete categories). Supports dry_run/preview_token.",
-  input: object({
+  description: "Create a category in an exact category group, optionally with a target (goal). Journaled for audit (the API cannot delete categories). Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     category_group_id: id("Exact category group UUID (not an internal group)."),
     name: text(100, "Category name."),
     note: nullableText(500, "Note.").optional(),
     ...goalFields,
-    ...previewFields,
   }),
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
@@ -308,15 +398,14 @@ export const updateCategory = defineMutation({
   name: "update_category",
   title: "Update category",
   description:
-    "Rename a category, change its note, move it to another exact group, or change its target. Name/note/group changes are journaled for undo (target changes are recorded but not reversible). Supports dry_run/preview_token.",
-  input: object({
+    "Rename a category, change its note, move it to another exact group, or change its target. Name/note/group changes are journaled for undo (target changes are recorded but not reversible). Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     category_id: id("Exact category UUID."),
     name: text(100, "New name.").optional(),
     note: nullableText(500, "New note (null clears it).").optional(),
     category_group_id: id("Exact UUID of the group to move the category to.").optional(),
     ...goalFields,
-    ...previewFields,
   }),
   idempotent: true,
   run: async (s, input) => {
@@ -372,8 +461,8 @@ export const updateCategory = defineMutation({
 export const createCategoryGroup = defineMutation({
   name: "create_category_group",
   title: "Create category group",
-  description: "Create a category group (name up to 50 characters). Journaled for audit. Supports dry_run/preview_token.",
-  input: object({ budget_id: budgetIdWrite(), name: text(50, "Group name (max 50 characters)."), ...previewFields }),
+  description: "Create a category group (name up to 50 characters). Journaled for audit. Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({ budget_id: budgetIdWrite(), name: text(50, "Group name (max 50 characters).") }),
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
     const name = boundedText(input.name, "name", 50);
@@ -392,8 +481,8 @@ export const createCategoryGroup = defineMutation({
 export const updateCategoryGroup = defineMutation({
   name: "update_category_group",
   title: "Rename category group",
-  description: "Rename a category group by exact ID. Journaled for undo; supports dry_run/preview_token.",
-  input: object({ budget_id: budgetIdWrite(), category_group_id: id("Exact category group UUID."), name: text(50, "New name (max 50 characters)."), ...previewFields }),
+  description: "Rename a category group by exact ID. Journaled for undo; preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({ budget_id: budgetIdWrite(), category_group_id: id("Exact category group UUID."), name: text(50, "New name (max 50 characters).") }),
   idempotent: true,
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);

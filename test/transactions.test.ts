@@ -5,14 +5,17 @@ import { createTransaction, createTransactions, deleteTransaction, updateTransac
 import { IDS, uid } from "./helpers/fake-ynab.ts";
 import { harness, OWNER } from "./helpers/harness.ts";
 
-const item = { account_id: IDS.checking, date: "2026-12-16" };
+const item = { account_id: IDS.checking, date: "2026-12-16", payee_id: IDS.grocer };
 const base = { budget_id: IDS.plan, ...item };
+/** No payee: for transfers, which take transfer_account_id instead. */
+const bare = { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16" };
 
 describe("create_transaction", () => {
   it("creates with exact decimal money, uncleared by default, and no generated import_id", async () => {
     const h = harness();
     const result = await h.mutate(createTransaction, { ...base, amount: "-12.34", payee_id: IDS.grocer, category_id: IDS.groceries, memo: "milk" });
-    expect(result.dry_run).toBe(false);
+    expect(result.mode).toBe("execute");
+    expect(result.preview_verified).toBe(true);
     expect(result.transaction.amount).toBe("-12.34");
     expect(result.transaction.amount_milliunits).toBe(-12340);
     expect(result.verification.ok).toBe(true);
@@ -29,15 +32,15 @@ describe("create_transaction", () => {
 
   it("uses the plan's currency digits: JPY has none", async () => {
     const h = harness();
-    const ok = await h.mutate(createTransaction, { budget_id: IDS.planJpy, account_id: IDS.jpyCash, date: "2026-12-16", amount: "-1500", category_id: IDS.jpyFood });
+    const ok = await h.mutate(createTransaction, { budget_id: IDS.planJpy, account_id: IDS.jpyCash, date: "2026-12-16", amount: "-1500", payee_id: IDS.grocer, category_id: IDS.jpyFood });
     expect(ok.transaction.amount).toBe("-1500");
     expect(ok.transaction.amount_milliunits).toBe(-1_500_000);
-    await expect(h.mutate(createTransaction, { budget_id: IDS.planJpy, account_id: IDS.jpyCash, date: "2026-12-16", amount: "-15.5" })).rejects.toThrow(/more decimal places/);
+    await expect(h.mutate(createTransaction, { budget_id: IDS.planJpy, account_id: IDS.jpyCash, date: "2026-12-16", amount: "-15.5", payee_id: IDS.grocer })).rejects.toThrow(/more decimal places/);
   });
 
   it("uses the plan's currency digits: KWD has three", async () => {
     const h = harness();
-    const ok = await h.mutate(createTransaction, { budget_id: IDS.planKwd, account_id: IDS.kwdCash, date: "2026-12-16", amount: "-1.234" });
+    const ok = await h.mutate(createTransaction, { budget_id: IDS.planKwd, account_id: IDS.kwdCash, date: "2026-12-16", amount: "-1.234", payee_id: IDS.grocer });
     expect(ok.transaction.amount_milliunits).toBe(-1234);
   });
 
@@ -98,12 +101,12 @@ describe("create_transaction", () => {
 
   it("creates transfers by exact account ID", async () => {
     const h = harness();
-    const result = await h.mutate(createTransaction, { ...base, amount: "-50.00", transfer_account_id: IDS.savings });
+    const result = await h.mutate(createTransaction, { ...bare, amount: "-50.00", transfer_account_id: IDS.savings });
     expect(result.transaction.payee_id).toBe(IDS.tpSavings);
     expect(result.transaction.transfer_account_id).toBe(IDS.savings);
-    await expect(h.mutate(createTransaction, { ...base, amount: "-50.00", transfer_account_id: IDS.savings, category_id: IDS.dining })).rejects.toThrow(/no category/);
-    await expect(h.mutate(createTransaction, { ...base, amount: "-50.00", transfer_account_id: IDS.closed })).rejects.toThrow(/closed/);
-    await expect(h.mutate(createTransaction, { ...base, amount: "-50.00", transfer_account_id: IDS.savings, payee_id: IDS.grocer })).rejects.toThrow(/only one of/);
+    await expect(h.mutate(createTransaction, { ...bare, amount: "-50.00", transfer_account_id: IDS.savings, category_id: IDS.dining })).rejects.toThrow(/no category/);
+    await expect(h.mutate(createTransaction, { ...bare, amount: "-50.00", transfer_account_id: IDS.closed })).rejects.toThrow(/closed/);
+    await expect(h.mutate(createTransaction, { ...base, amount: "-50.00", transfer_account_id: IDS.savings })).rejects.toThrow(/payee_id or transfer_account_id|only one of/);
   });
 
   it("refuses an identical create within 15 minutes unless allow_duplicate", async () => {

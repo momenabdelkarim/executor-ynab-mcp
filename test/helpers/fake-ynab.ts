@@ -67,6 +67,10 @@ export interface InjectedFailure {
   status: number | "network";
   times: number;
   body?: unknown;
+  /** A raw response body (not JSON-encoded), for malformed responses. */
+  raw?: string;
+  /** Apply the request first, then answer with the failure (an ambiguous outcome). */
+  apply?: boolean;
 }
 
 export interface LoggedRequest {
@@ -263,6 +267,19 @@ export class FakeYnab {
     this.failures.push({ method, path, status, times, ...(body === undefined ? {} : { body }) });
   }
 
+  /** Answer the next matching request with this exact text and status, without applying it. */
+  respondRaw(method: string, path: RegExp, status: number, raw: string, options: { apply?: boolean; times?: number } = {}): void {
+    this.failures.push({ method, path, status, times: options.times ?? 1, raw, apply: options.apply ?? false });
+  }
+
+  /** Apply the next matching request, then fail it: YNAB made the change but the answer was lost. */
+  applyThenFail(method: string, path: RegExp, status: number | "network", times = 1): void {
+    this.failures.push({ method, path, status, times, apply: true });
+  }
+
+  /** Per-plan currency_format overrides (null removes it), for precision tests. */
+  readonly currencyOverrides = new Map<string, unknown>();
+
   writes(): LoggedRequest[] {
     return this.log.filter((r) => r.method !== "GET");
   }
@@ -282,7 +299,9 @@ export class FakeYnab {
     const failure = this.failures.find((f) => f.method === method && f.path.test(path) && f.times > 0);
     if (failure) {
       failure.times -= 1;
+      if (failure.apply) this.route(method, path, url.searchParams, body);
       if (failure.status === "network") throw new TypeError("network connection lost");
+      if (failure.raw !== undefined) return new Response(failure.raw, { status: failure.status, headers: { "content-type": "application/json" } });
       return json(failure.status, failure.body ?? { error: { id: String(failure.status), name: "injected", detail: "Injected failure" } });
     }
     return this.route(method, path, url.searchParams, body);
@@ -481,6 +500,7 @@ export class FakeYnab {
   }
 
   private currencyFormat(plan: Plan) {
+    if (this.currencyOverrides.has(plan.id)) return this.currencyOverrides.get(plan.id);
     return { iso_code: plan.iso, decimal_digits: plan.digits, currency_symbol: plan.iso === "USD" ? "$" : plan.iso, decimal_separator: ".", group_separator: ",", symbol_first: true, display_symbol: true, example_format: "123,456.78" };
   }
 

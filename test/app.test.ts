@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { ProviderError } from "apps";
 import { describe, expect, it } from "vitest";
 import app from "../index.ts";
@@ -7,7 +7,13 @@ import { ynab } from "../src/provider.ts";
 import { FakeYnab, IDS } from "./helpers/fake-ynab.ts";
 import { TestSql } from "./helpers/sqlite.ts";
 
-type Native = { kind: "query" | "mutation"; approval?: (ctx: unknown) => Effect.Effect<string>; annotations?: Record<string, unknown>; run: (ctx: unknown, input: unknown) => Effect.Effect<unknown, unknown> };
+type Native = {
+  kind: "query" | "mutation";
+  input: unknown;
+  approval?: (ctx: unknown) => Effect.Effect<string>;
+  annotations?: Record<string, unknown>;
+  run: (ctx: unknown, input: unknown) => Effect.Effect<unknown, unknown>;
+};
 
 function native(op: object): Native {
   const value = Object.getOwnPropertySymbols(op)
@@ -67,7 +73,8 @@ describe("tool catalog", () => {
     const router = Object.getOwnPropertySymbols(tools).map((s) => (tools as unknown as Record<symbol, { meta: { instructions?: string }; children: Record<string, unknown> }>)[s])[0];
     expect(Object.keys(router?.children ?? {})).toEqual(toolGroups.map((g) => g.key));
     expect(router?.meta.instructions).toBe(INSTRUCTIONS);
-    expect(INSTRUCTIONS).toMatch(/dry_run/);
+    expect(INSTRUCTIONS).toMatch(/mode: "preview"/);
+    expect(INSTRUCTIONS).not.toMatch(/dry_run/);
     expect(INSTRUCTIONS).toMatch(/never blindly repeat/);
   });
 });
@@ -112,10 +119,13 @@ describe("Executor wiring", () => {
     };
   }
 
+  /** Like the Executor host: decode the input with the tool's own schema, then run it. */
   function call(name: string, input: unknown, fake = new FakeYnab(), db = new TestSql()) {
     const spec = allTools.find((t) => t.name === name);
     if (!spec) throw new Error(name);
-    return Effect.runPromise(native(buildOperation(spec)).run(context(fake, db), input));
+    const op = native(buildOperation(spec));
+    const decode = (Schema as unknown as { decodeUnknownEffect: (s: unknown) => (i: unknown) => Effect.Effect<unknown, unknown> }).decodeUnknownEffect(op.input);
+    return Effect.runPromise(Effect.flatMap(decode(input), (decoded) => op.run(context(fake, db), decoded)));
   }
 
   it("default-exports a defineApp app needing one YNAB account", () => {
@@ -136,8 +146,12 @@ describe("Executor wiring", () => {
   it("runs a mutation end to end and journals it in app SQLite", async () => {
     const fake = new FakeYnab();
     const db = new TestSql();
-    const result = (await call("create_transaction", { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-01", amount: "-1.00" }, fake, db)) as { undo_entry_id: string };
+    const input = { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-01", amount: "-1.00", payee_id: IDS.grocer };
+    const preview = (await call("create_transaction", { ...input, mode: "preview" }, fake, db)) as { preview_token: string };
+    expect(fake.writes()).toHaveLength(0);
+    const result = (await call("create_transaction", { ...input, mode: "execute", preview_token: preview.preview_token }, fake, db)) as { undo_entry_id: string };
     expect(result.undo_entry_id).toBeTruthy();
+    expect(fake.writes()).toHaveLength(1);
     expect(db.count("undo_journal", "owner = ?", "acc_1")).toBe(1);
   });
 
@@ -147,7 +161,7 @@ describe("Executor wiring", () => {
     const error = await call("list_accounts", { budget_id: IDS.plan }, fake).catch((e: unknown) => e);
     expect(JSON.stringify(error)).toMatch(/unauthorized/);
     const fake2 = new FakeYnab();
-    fake2.fail("GET", /accounts$/, 400, 1, { error: { id: "400", name: "bad", detail: `Bearer ${"s".repeat(40)} for ${IDS.plan}` } });
+    fake2.fail("GET", /accounts$/, 400, 1, { error: { id: "400", name: "upstream_name_zq", detail: `Bearer ${"s".repeat(40)} payee "Secret Grocer" in ${IDS.plan}` } });
     const other = await call("list_accounts", { budget_id: IDS.plan }, fake2).then(
       () => null,
       (e: unknown) => e,
@@ -155,8 +169,12 @@ describe("Executor wiring", () => {
     expect(other).not.toBeNull();
     const text = `${(other as Error).message} ${JSON.stringify(other)}`;
     expect(text).toContain("YnabApiError");
-    expect(text).toContain(IDS.plan);
+    expect(text).toContain("400");
+    // Only the app's own allowlisted message: no upstream prose, names or IDs.
     expect(text).not.toContain("s".repeat(40));
+    expect(text).not.toContain("Secret Grocer");
+    expect(text).not.toContain("upstream_name_zq");
+    expect(text).not.toContain(IDS.plan);
   });
 });
 

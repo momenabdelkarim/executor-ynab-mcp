@@ -3,7 +3,6 @@
  * merge the change into the full current record. Split scheduled transactions are read-only here
  * because YNAB's API cannot write their split lines. Only the delete needs approval.
  */
-import { boolean, object } from "apps";
 import { InputError, SafetyError } from "../core/errors.ts";
 import { formatMilliunits, toMilliunits } from "../core/money.ts";
 import {
@@ -16,7 +15,8 @@ import {
   flagColor,
   oneOf,
   optionalExactId,
-  payeeName,
+  refusePayeeName,
+  strictBoolean,
   readBudgetId,
   scheduledDate,
   serverKnowledge,
@@ -25,15 +25,15 @@ import {
 } from "../core/validate.ts";
 import { LIMITS } from "../config.ts";
 import type { WriteServices } from "../services.ts";
-import { receiptKey } from "../store/receipts.ts";
+import { receiptKey, recentReceiptStatus } from "../store/receipts.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { describeAmount, formatScheduled, page } from "../ynab/format.ts";
 import { scheduledBody, scheduledMismatches } from "../ynab/scheduled.ts";
 import type { Account, SaveScheduledTransactionBody, ScheduledTransaction } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
-import { amount, budgetIdRead, budgetIdWrite, date, enumOf, id, integer, lastKnowledge, limit, nullableEnum, nullableId, nullableText, offset, previewFields, text } from "./schemas.ts";
-import { runWrite, stripRaw } from "./write.ts";
+import { amount, boolean, budgetIdRead, budgetIdWrite, date, enumOf, id, integer, lastKnowledge, limit, nullableEnum, nullableId, nullableText, object, offset, text, writeInput } from "./schemas.ts";
+import { runApprovedWrite, runWrite, stripRaw } from "./write.ts";
 
 function scheduledFromResponse(response: unknown): ScheduledTransaction {
   return (response as { data: { scheduled_transaction: ScheduledTransaction } }).data.scheduled_transaction;
@@ -94,7 +94,6 @@ interface ScheduledFields {
   frequency?: string | undefined;
   amount?: string | number | undefined;
   payee_id?: string | undefined;
-  payee_name?: string | undefined;
   transfer_account_id?: string | undefined;
   category_id?: string | null | undefined;
   memo?: string | null | undefined;
@@ -108,17 +107,11 @@ function prepareScheduled(fields: ScheduledFields, digits: number, now: number):
   if (fields.date !== undefined) body.date = scheduledDate(fields.date, now);
   if (fields.frequency !== undefined) body.frequency = oneOf(FREQUENCIES, fields.frequency, "frequency");
   if (fields.amount !== undefined) body.amount = toMilliunits(fields.amount, digits, { field: "amount" });
+  refusePayeeName(fields, "scheduled transaction");
   const payeeId = optionalExactId("payee", fields.payee_id);
-  const name = payeeName(fields.payee_name);
   const transferAccountId = optionalExactId("transfer account", fields.transfer_account_id) ?? null;
-  if ([payeeId, name, transferAccountId].filter((v) => v !== undefined && v !== null).length > 1) {
-    throw new InputError("Give only one of payee_id, payee_name or transfer_account_id.");
-  }
+  if (payeeId && transferAccountId) throw new InputError("Give only one of payee_id or transfer_account_id.");
   if (payeeId) body.payee_id = payeeId;
-  if (name !== undefined) {
-    body.payee_id = null;
-    body.payee_name = name;
-  }
   if (fields.category_id !== undefined) body.category_id = optionalExactId("category", fields.category_id) ?? null;
   if (fields.memo !== undefined) body.memo = boundedText(fields.memo, "memo", 500) ?? null;
   const flag = flagColor(fields.flag_color);
@@ -145,8 +138,7 @@ const scheduledFieldSchemas = {
   date: date("Next date it is due: today or later, at most five years ahead."),
   frequency: enumOf(FREQUENCIES, "How often it repeats (never = once)."),
   amount: amount("Signed amount: negative for an outflow, positive for an inflow."),
-  payee_id: id("Exact payee UUID.").optional(),
-  payee_name: text(200, "Payee by exact name (YNAB matches or creates it). Never a transfer name.").optional(),
+  payee_id: id("Exact payee UUID (find it with search_payees; create a new one with create_payee). Names are not accepted.").optional(),
   transfer_account_id: id("Exact UUID of the account on the other side of a scheduled transfer.").optional(),
   memo: text(500, "Memo.").optional(),
   flag_color: enumOf(FLAG_COLORS, "Flag color.").optional(),
@@ -156,22 +148,25 @@ export const createScheduledTransaction = defineMutation({
   name: "create_scheduled_transaction",
   title: "Create scheduled transaction",
   description:
-    "Create a scheduled (future or recurring) transaction with exact IDs. YNAB's API cannot create split scheduled transactions or use Credit Card Payment categories. An identical create within 15 minutes is refused unless allow_duplicate. Journaled: undo_create_by_delete removes it. Supports dry_run/preview_token.",
-  input: object({
+    "Create a scheduled (future or recurring) transaction with exact IDs: payee_id or transfer_account_id is required (payee names are not accepted). YNAB's API cannot create split scheduled transactions or use Credit Card Payment categories. An identical create within 15 minutes is refused unless allow_duplicate. Journaled: undo_create_by_delete removes it. Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     account_id: id("Exact account UUID."),
     ...scheduledFieldSchemas,
     category_id: id("Exact category UUID.").optional(),
     allow_duplicate: boolean({ description: "Create even if an identical one was created in the last 15 minutes." }).optional(),
-    ...previewFields,
   }),
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
+    const allowDuplicate = strictBoolean(input.allow_duplicate, "allow_duplicate") === true;
     const { body: partial, transferAccountId } = prepareScheduled(input, digits, s.now());
     if (!partial.account_id || !partial.date || !partial.frequency || partial.amount === undefined) {
       throw new InputError("account_id, date, frequency and amount are required.");
+    }
+    if (!partial.payee_id && !transferAccountId) {
+      throw new InputError("payee_id or transfer_account_id is required: find the payee with search_payees, or create it with create_payee and use its payee_id.");
     }
     const body = partial as SaveScheduledTransactionBody;
     const { account, transferPayeeId } = await checkScheduledAccounts(s, budgetId, body.account_id, transferAccountId);
@@ -183,13 +178,15 @@ export const createScheduledTransaction = defineMutation({
       budget_id: budgetId,
       summary: `Schedule ${label} in "${account.name}" from ${body.date}, ${body.frequency}.`,
       requests: [{ method: "POST", path: ynabPath`/plans/${budgetId}/scheduled_transactions`, body: { scheduled_transaction: body } }],
+      state: { recent_receipts: recentReceiptStatus(s.sql, s.owner, s.now(), [receipt]) },
+      safety: { allow_duplicate: allowDuplicate },
       details: { account_name: account.name, amount: formatMilliunits(body.amount as number, digits), currency: currency.iso_code },
       receipts: [receipt],
       finish: ([response]) => {
         const st = scheduledFromResponse(response);
         return { scheduled_transaction: formatScheduled(st, digits), raw: st };
       },
-      verify: (result) => scheduledMismatches({ ...body, payee_name: undefined, payee_id: body.payee_id ?? undefined }, result.raw),
+      verify: (result) => scheduledMismatches(body, result.raw),
       journal: (result) => ({
         budget_id: budgetId,
         tool: "create_scheduled_transaction",
@@ -205,8 +202,8 @@ export const updateScheduledTransaction = defineMutation({
   name: "update_scheduled_transaction",
   title: "Update scheduled transaction",
   description:
-    "Change a scheduled transaction by exact ID: account, next date, frequency, amount, payee, category, memo or flag. Unchanged fields keep their current values (YNAB replaces the whole record). Split scheduled transactions are refused. Journaled for undo_operation. Supports dry_run/preview_token.",
-  input: object({
+    "Change a scheduled transaction by exact ID: account, next date, frequency, amount, payee, category, memo or flag. Unchanged fields keep their current values (YNAB replaces the whole record). Split scheduled transactions are refused. Journaled for undo_operation. Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     scheduled_transaction_id: id("Exact scheduled transaction UUID."),
     account_id: id("Move to this exact account UUID.").optional(),
@@ -214,12 +211,10 @@ export const updateScheduledTransaction = defineMutation({
     frequency: scheduledFieldSchemas.frequency.optional(),
     amount: scheduledFieldSchemas.amount.optional(),
     payee_id: scheduledFieldSchemas.payee_id,
-    payee_name: scheduledFieldSchemas.payee_name,
     transfer_account_id: scheduledFieldSchemas.transfer_account_id,
     category_id: nullableId("Exact category UUID (null to clear).").optional(),
     memo: nullableText(500, "Memo (null clears it).").optional(),
     flag_color: nullableEnum(FLAG_COLORS, "Flag color (null or empty clears it).").optional(),
-    ...previewFields,
   }),
   idempotent: true,
   run: async (s, input) => {
@@ -234,12 +229,11 @@ export const updateScheduledTransaction = defineMutation({
     if (isSplit(before)) throw new SafetyError("This scheduled transaction is a split; YNAB's API cannot rewrite its split lines. Change it in YNAB.");
     const current = scheduledBody(before);
     const body: SaveScheduledTransactionBody = { ...current, ...changes };
-    if (body.payee_name !== undefined) body.payee_id = null;
     if (changes.account_id !== undefined || transferAccountId) {
       const { transferPayeeId } = await checkScheduledAccounts(s, budgetId, body.account_id, transferAccountId);
       if (transferPayeeId) body.payee_id = transferPayeeId;
     }
-    const changed = (Object.keys(body) as Array<keyof SaveScheduledTransactionBody>).filter((key) => key === "payee_name" || (body[key] ?? null) !== (current[key] ?? null));
+    const changed = (Object.keys(body) as Array<keyof SaveScheduledTransactionBody>).filter((key) => (body[key] ?? null) !== (current[key] ?? null));
     if (changed.length === 0) throw new InputError("Nothing would change: the scheduled transaction already has these values.");
     return runWrite(s, input, {
       tool: "update_scheduled_transaction",
@@ -252,7 +246,7 @@ export const updateScheduledTransaction = defineMutation({
         const st = scheduledFromResponse(response);
         return { scheduled_transaction: formatScheduled(st, digits), raw: st };
       },
-      verify: (result) => scheduledMismatches({ ...body, payee_name: undefined, payee_id: body.payee_name !== undefined ? undefined : body.payee_id }, result.raw),
+      verify: (result) => [...(result.raw.id === scheduledId ? [] : [`YNAB returned ${result.raw.id}, expected ${scheduledId}`]), ...scheduledMismatches(body, result.raw)],
       journal: (result) => ({
         budget_id: budgetId,
         tool: "update_scheduled_transaction",
@@ -281,12 +275,17 @@ export const deleteScheduledTransaction = defineMutation({
     if (before.deleted) throw new SafetyError(`Scheduled transaction ${scheduledId} is already deleted.`);
     const label = `${describeAmount(before.amount, digits, currency.iso_code)} ${before.frequency} (${before.payee_name ?? "no payee"}, next ${before.date_next})`;
     const split = isSplit(before);
-    return runWrite(s, {}, {
+    return runApprovedWrite(s, {
       tool: "delete_scheduled_transaction",
       budget_id: budgetId,
       summary: `Delete scheduled transaction ${scheduledId}: ${label}.`,
       requests: [{ method: "DELETE", path: ynabPath`/plans/${budgetId}/scheduled_transactions/${scheduledId}` }],
-      finish: () => ({ deleted_scheduled_transaction: formatScheduled(before, digits) }),
+      finish: ([response]) => ({
+        deleted_scheduled_transaction: formatScheduled(before, digits),
+        raw: (response as { data?: { scheduled_transaction?: ScheduledTransaction } } | null)?.data?.scheduled_transaction ?? null,
+      }),
+      verify: (result) =>
+        result.raw && result.raw.id === scheduledId && result.raw.deleted === true ? [] : [`YNAB's response does not confirm that ${scheduledId} was deleted`],
       journal: () => ({
         budget_id: budgetId,
         tool: "delete_scheduled_transaction",
@@ -295,7 +294,7 @@ export const deleteScheduledTransaction = defineMutation({
         before: formatScheduled(before, digits),
         ...(split ? { note: "A split scheduled transaction cannot be recreated through YNAB's API; this entry is a record only." } : {}),
       }),
-    });
+    }).then(stripRaw);
   },
 });
 

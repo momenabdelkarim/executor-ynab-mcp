@@ -4,7 +4,6 @@
  * checked batch by exact ID. Marking transactions reconciled and creating balance adjustments are
  * left to YNAB's own reconcile flow.
  */
-import { object } from "apps";
 import { LIMITS } from "../config.ts";
 import { InputError, SafetyError } from "../core/errors.ts";
 import { formatMilliunits, sumMilliunits, toMilliunits } from "../core/money.ts";
@@ -13,10 +12,10 @@ import type { ReadServices } from "../services.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { describeAmount, formatAccount, money } from "../ynab/format.ts";
-import { fetchByIds, fieldMismatches, snapshotFields } from "../ynab/transactions.ts";
+import { fetchByIds, fieldMismatches, guardFields, snapshotFields } from "../ynab/transactions.ts";
 import type { Account, Transaction } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
-import { amount, budgetIdRead, budgetIdWrite, date, id, ids, integer, previewFields } from "./schemas.ts";
+import { amount, budgetIdRead, budgetIdWrite, date, id, ids, integer, object, writeInput } from "./schemas.ts";
 import { runWrite, stripRaw } from "./write.ts";
 
 async function accountState(s: ReadServices, budgetId: string, accountId: string, untilDate?: string): Promise<{ account: Account; transactions: Transaction[]; digits: number; iso: string }> {
@@ -194,7 +193,7 @@ export const getReconciliationDiscrepancy = defineQuery({
         uncleared.length > 60
           ? "Only the 60 most recent uncleared transactions were searched for matching sets."
           : "Matching sets are suggestions; compare them with the statement before clearing anything.",
-      next_step: "After checking against the statement, clear_transactions can mark the right ones cleared (dry_run first).",
+      next_step: "After checking against the statement, clear_transactions can mark the right ones cleared (preview first).",
     };
   },
 });
@@ -202,13 +201,12 @@ export const getReconciliationDiscrepancy = defineQuery({
 export const clearTransactions = defineMutation({
   name: "clear_transactions",
   title: "Clear transactions (batch)",
-  description: `Mark up to ${LIMITS.maxBatchSize} uncleared transactions in one account as cleared, by exact ID, after checking them against a statement. Refuses IDs from another account or that are not uncleared. With expected_total, refuses unless the selected amounts add up to it exactly. Journaled for undo_operation. Supports dry_run/preview_token.`,
-  input: object({
+  description: `Mark up to ${LIMITS.maxBatchSize} uncleared transactions in one account as cleared, by exact ID, after checking them against a statement. Refuses IDs from another account or that are not uncleared. With expected_total, refuses unless the selected amounts add up to it exactly. Journaled for undo_operation. Preview first (mode: "preview"), then execute with the preview_token.`,
+  input: writeInput({
     budget_id: budgetIdWrite(),
     account_id: id("Exact account UUID the transactions belong to."),
     transaction_ids: ids("Exact transaction UUIDs to mark cleared."),
     expected_total: amount("Optional check: the selected transactions must sum to exactly this.").optional(),
-    ...previewFields,
   }),
   idempotent: true,
   run: async (s, input) => {
@@ -236,7 +234,7 @@ export const clearTransactions = defineMutation({
       budget_id: budgetId,
       summary: `Mark ${rows.length} transactions totalling ${describeAmount(total, digits, currency.iso_code)} as cleared.`,
       requests: [{ method: "PATCH", path: ynabPath`/plans/${budgetId}/transactions`, body: { transactions: requests } }],
-      state: rows.map(snapshotFields),
+      state: { transactions: rows.map(snapshotFields), expected_total: input.expected_total === undefined ? null : total },
       details: { transactions: rows.map((t) => brief(t, digits)) },
       finish: ([response]) => {
         const data = (response as { data: api.SaveTransactionsResult }).data;
@@ -254,7 +252,12 @@ export const clearTransactions = defineMutation({
         budget_id: budgetId,
         tool: "clear_transactions",
         summary: `Cleared ${result.raws.length} transactions totalling ${describeAmount(total, digits, currency.iso_code)}.`,
-        undo: { type: "restore_transactions", rows: result.raws.map((t) => ({ id: t.id, restore: { cleared: "uncleared" }, expected: { cleared: t.cleared } })) },
+        undo: {
+          type: "restore_transactions",
+          rows: result.raws.map((t) => ({ id: t.id, restore: { cleared: "uncleared" }, expected: { cleared: t.cleared, ...guardFields(t) } })),
+        },
+        before: rows.map((t) => ({ id: t.id, ...snapshotFields(t) })),
+        after: result.raws.map((t) => ({ id: t.id, ...snapshotFields(t) })),
       }),
     }).then(stripRaw);
   },

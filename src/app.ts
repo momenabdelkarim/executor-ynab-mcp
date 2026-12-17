@@ -23,6 +23,7 @@ import { reconciliationGroup } from "./tools/reconciliation.ts";
 import { scheduledGroup } from "./tools/scheduled.ts";
 import { transactionReadTools } from "./tools/transactions-read.ts";
 import { transactionWriteTools } from "./tools/transactions-write.ts";
+import { toAppsSchema } from "./tools/schemas.ts";
 import { undoGroup } from "./tools/undo.ts";
 
 export const requirements = { user: { accounts: { ynab } } };
@@ -77,7 +78,7 @@ async function boundary(work: () => Promise<unknown>): Promise<unknown> {
 
 function buildQuery(spec: QuerySpec<unknown>) {
   return query(
-    { title: spec.title, description: spec.description, input: spec.input, annotations: { title: spec.title, readOnlyHint: true, openWorldHint: true } },
+    { title: spec.title, description: spec.description, input: toAppsSchema(spec.input), annotations: { title: spec.title, readOnlyHint: true, openWorldHint: true } },
     async (ctx: Query, input: unknown) => boundary(() => spec.run(readServices(serviceOptions(ctx), ctx.sql), input)),
   );
 }
@@ -86,7 +87,7 @@ function buildMutation(spec: MutationSpec<unknown>) {
   const options = {
     title: spec.title,
     description: spec.description,
-    input: spec.input,
+    input: toAppsSchema(spec.input),
     annotations: {
       title: spec.title,
       readOnlyHint: false,
@@ -108,13 +109,14 @@ export const INSTRUCTIONS = `
 Tools for one person's YNAB account. Amounts are currency units as exact decimal strings (such as "-12.34"; negative is an outflow), never milliunits, and must not have more decimals than the plan's currency. Every amount in a result comes as a decimal string plus *_milliunits.
 
 Safety rules the tools enforce:
+- Inputs are strict: an unknown or misspelt field is refused, never ignored, and booleans must be true or false, not strings.
 - Writes take exact IDs only. Find IDs with list_budgets, list_accounts, list_categories, search_payees, list_transactions or search_transactions. Writes refuse budget_id "last-used" and "default"; use the exact plan UUID.
-- Nothing is looked up by name on a write. When a name matches more than one entity, ask the user which one.
-- Preview before writing: call a write tool with dry_run: true, show the user the summary, then call it again with the same arguments plus preview_token. The token is single-use, expires in 10 minutes, and the write is refused if YNAB changed in between.
+- Nothing is looked up by name on a write. Transactions and scheduled transactions take payee_id or transfer_account_id, never a payee name. For a brand-new payee, call create_payee first and use its payee_id. When a name matches more than one entity, ask the user which one.
+- Every routine write needs an explicit mode. Call it with mode: "preview", show the user the summary, then call it again with the same arguments, mode: "execute" and the preview_token. The token is single-use, expires in 10 minutes, and the write is refused if YNAB changed in between, including the balances, duplicate status and currency precision it was checked against.
 - Writes are never retried. If a write reports an uncertain outcome or a rate limit, check current state (list_transactions, list_undo_history) before trying again; never blindly repeat it.
 - Creating the same transaction twice within 15 minutes is refused unless allow_duplicate is true. Leave import_id out for manual entries.
 - delete_transaction, delete_scheduled_transaction and undo_create_by_delete always ask the user to approve. Show the user what will be deleted first.
-- Every write is journaled. To reverse one, call preview_undo with its undo_entry_id, then undo_operation (or undo_create_by_delete when it would delete) with expected_fingerprint. An undo is refused if the data was changed since.
+- Every write is journaled. To reverse one, call preview_undo with its undo_entry_id, then undo_operation (or undo_create_by_delete when it would delete) with the same budget_id and expected_fingerprint. An undo is refused if the data was changed since, including split lines, bank matches and transfer links.
 - YNAB allows 200 requests per hour. Prefer one list call with filters over many single reads.
 `;
 

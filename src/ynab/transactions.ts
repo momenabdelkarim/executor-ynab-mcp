@@ -3,8 +3,9 @@
  * exact ID with few requests, snapshots for undo, and post-write verification.
  */
 import { LIMITS } from "../config.ts";
+import { canonicalJson } from "../core/canonical.ts";
 import { InputError, SafetyError, YnabApiError } from "../core/errors.ts";
-import { sumMilliunits, toMilliunits, type AmountInput } from "../core/money.ts";
+import { assertItemExposure, exposure, sumMilliunits, toMilliunits, type AmountInput } from "../core/money.ts";
 import {
   CLEARED_STATUSES,
   addDays,
@@ -14,20 +15,20 @@ import {
   importId,
   oneOf,
   optionalExactId,
-  payeeName,
+  refusePayeeName,
+  strictBoolean,
   todayUtc,
   transactionDate,
 } from "../core/validate.ts";
-import type { TransactionFields } from "../undo/types.ts";
+import { GUARD_FIELDS, RESTORABLE_FIELDS, type SubtransactionSnapshot, type TransactionFields } from "../undo/types.ts";
 import * as api from "./api.ts";
 import type { YnabClient } from "./client.ts";
-import type { Account, SaveSubTransactionBody, SaveTransactionBody, Transaction } from "./types.ts";
+import type { Account, SaveSubTransactionBody, SaveTransactionBody, SubTransaction, Transaction } from "./types.ts";
 
 export interface SubtransactionInput {
   amount: AmountInput;
   category_id?: string | null | undefined;
   payee_id?: string | null | undefined;
-  payee_name?: string | null | undefined;
   memo?: string | null | undefined;
 }
 
@@ -36,7 +37,6 @@ export interface NewTransactionInput {
   date: string;
   amount: AmountInput;
   payee_id?: string | null | undefined;
-  payee_name?: string | null | undefined;
   transfer_account_id?: string | null | undefined;
   category_id?: string | null | undefined;
   memo?: string | null | undefined;
@@ -53,19 +53,21 @@ export interface PreparedTransaction {
   transferAccountId: string | null;
 }
 
+const SUBTRANSACTION_KEYS = ["amount", "category_id", "payee_id", "memo"] as const;
+
 export function validateSubtransactions(subs: readonly SubtransactionInput[], parentAmount: number, digits: number, field: string): SaveSubTransactionBody[] {
+  if (!Array.isArray(subs)) throw new InputError(`${field} must be a list of split lines.`);
   if (subs.length < 2) throw new InputError(`${field} needs at least two lines for a split.`);
   if (subs.length > LIMITS.maxSubtransactions) throw new SafetyError(`${field} has ${subs.length} lines; the limit is ${LIMITS.maxSubtransactions}.`);
   const lines = subs.map((sub, index) => {
     const at = `${field}[${index}]`;
+    if (typeof sub === "object" && sub !== null && "payee_name" in sub) refusePayeeName(sub, at);
+    assertKnownKeys(sub, SUBTRANSACTION_KEYS, at);
     const line: SaveSubTransactionBody = { amount: toMilliunits(sub.amount, digits, { field: `${at}.amount` }) };
     const categoryId = optionalExactId("category", sub.category_id, `${at}.category_id`);
     if (categoryId !== undefined) line.category_id = categoryId;
     const payeeId = optionalExactId("payee", sub.payee_id, `${at}.payee_id`);
-    const name = payeeName(sub.payee_name, `${at}.payee_name`);
-    if (payeeId && name) throw new InputError(`${at}: give payee_id or payee_name, not both.`);
     if (payeeId !== undefined) line.payee_id = payeeId;
-    if (name !== undefined) line.payee_name = name;
     const memo = boundedText(sub.memo, `${at}.memo`, 500);
     if (memo !== undefined) line.memo = memo;
     return line;
@@ -74,24 +76,37 @@ export function validateSubtransactions(subs: readonly SubtransactionInput[], pa
   if (total !== parentAmount) {
     throw new InputError(`${field} add up to ${total} milliunits but the transaction amount is ${parentAmount}. Split lines must sum exactly to the amount.`);
   }
+  // Offsetting lines (+X and -X) net to zero but still move money; cap their absolute total.
+  assertItemExposure(exposure(parentAmount, lines.map((l) => l.amount)), digits, field);
   return lines;
 }
 
-/** Validate a new transaction. Only exact IDs are accepted; nothing is looked up by name. */
+/** The money a transaction body moves: its amount, or its split lines' absolute total if larger. */
+export function bodyExposure(body: SaveTransactionBody): bigint {
+  return exposure(body.amount ?? 0, (body.subtransactions ?? []).map((l) => l.amount));
+}
+
+/**
+ * Validate a new transaction. Only exact IDs are accepted; nothing is looked up by name. The payee
+ * is required and must be an exact payee_id or a transfer_account_id.
+ */
 export function prepareNewTransaction(input: NewTransactionInput, digits: number, now: number, field = "transaction"): PreparedTransaction {
+  refusePayeeName(input, field);
   const accountId = exactId("account", input.account_id, `${field}.account_id`);
   const date = transactionDate(input.date, now, `${field}.date`);
   const amount = toMilliunits(input.amount, digits, { field: `${field}.amount` });
   const body: SaveTransactionBody = { account_id: accountId, date, amount };
 
-  const payeeId = optionalExactId("payee", input.payee_id, `${field}.payee_id`);
-  const name = payeeName(input.payee_name, `${field}.payee_name`);
+  const payeeId = optionalExactId("payee", input.payee_id, `${field}.payee_id`) ?? null;
   const transferAccountId = optionalExactId("transfer account", input.transfer_account_id, `${field}.transfer_account_id`) ?? null;
-  const payeeChoices = [payeeId, name, transferAccountId].filter((v) => v !== undefined && v !== null);
-  if (payeeChoices.length > 1) throw new InputError(`${field}: give only one of payee_id, payee_name or transfer_account_id.`);
+  if (payeeId && transferAccountId) throw new InputError(`${field}: give payee_id or transfer_account_id, not both.`);
+  if (!payeeId && !transferAccountId) {
+    throw new InputError(
+      `${field}: give the exact payee_id (find it with search_payees; create a new payee with create_payee first) or transfer_account_id for a transfer.`,
+    );
+  }
   if (transferAccountId === accountId) throw new InputError(`${field}: an account cannot transfer to itself.`);
   if (payeeId) body.payee_id = payeeId;
-  if (name !== undefined) body.payee_name = name;
 
   const categoryId = optionalExactId("category", input.category_id, `${field}.category_id`);
   if (input.subtransactions !== undefined) {
@@ -105,7 +120,8 @@ export function prepareNewTransaction(input: NewTransactionInput, digits: number
   const memo = boundedText(input.memo, `${field}.memo`, 500);
   if (memo !== undefined) body.memo = memo;
   body.cleared = input.cleared === undefined ? "uncleared" : oneOf(CLEARED_STATUSES, input.cleared, `${field}.cleared`);
-  if (input.approved !== undefined) body.approved = input.approved;
+  const approved = strictBoolean(input.approved, `${field}.approved`);
+  if (approved !== undefined) body.approved = approved;
   const flag = flagColor(input.flag_color);
   if (flag !== undefined) body.flag_color = flag;
   const imported = importId(input.import_id, `${field}.import_id`);
@@ -142,7 +158,25 @@ export async function checkAccounts(client: YnabClient, budgetId: string, prepar
   return accounts;
 }
 
-/** The fields of a transaction an undo restores and checks. */
+/** Live split lines, normalized and sorted by ID, for snapshots. */
+export function subtransactionSnapshot(subs: readonly SubTransaction[] | undefined): SubtransactionSnapshot[] {
+  return (subs ?? [])
+    .filter((s) => !s.deleted)
+    .map((s) => ({
+      id: s.id,
+      amount: s.amount,
+      category_id: s.category_id ?? null,
+      payee_id: s.payee_id ?? null,
+      memo: s.memo ?? null,
+      transfer_account_id: s.transfer_account_id ?? null,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * Everything about a transaction an undo restores or must see unchanged: its own fields, its split
+ * lines, its bank-import and match links, and its transfer links.
+ */
 export function snapshotFields(t: Transaction): TransactionFields {
   return {
     account_id: t.account_id,
@@ -154,7 +188,27 @@ export function snapshotFields(t: Transaction): TransactionFields {
     cleared: t.cleared,
     approved: t.approved,
     flag_color: t.flag_color ? t.flag_color : null,
+    import_id: t.import_id ?? null,
+    matched_transaction_id: t.matched_transaction_id ?? null,
+    transfer_account_id: t.transfer_account_id ?? null,
+    transfer_transaction_id: t.transfer_transaction_id ?? null,
+    subtransactions: subtransactionSnapshot(t.subtransactions),
   };
+}
+
+/** The link and split fields of a snapshot, which an undo only ever compares. */
+export function guardFields(t: Transaction): TransactionFields {
+  const snapshot = snapshotFields(t);
+  const out: TransactionFields = {};
+  for (const key of GUARD_FIELDS) (out as Record<string, unknown>)[key] = snapshot[key];
+  return out;
+}
+
+/** Only the fields an undo may write back. */
+export function restorable(fields: TransactionFields): TransactionFields {
+  const out: TransactionFields = {};
+  for (const key of RESTORABLE_FIELDS) if (fields[key] !== undefined) (out as Record<string, unknown>)[key] = fields[key];
+  return out;
 }
 
 /** Rebuild a create body from a deleted transaction (no import_id: the recreated one is manual). */
@@ -179,16 +233,36 @@ export function recreateBody(t: Transaction): SaveTransactionBody {
   return body;
 }
 
-/** Fields that differ between what was requested and what YNAB holds. */
+/** Fields that differ between what was requested (or expected) and what YNAB holds. */
 export function fieldMismatches(requested: TransactionFields, actual: Transaction): string[] {
   const snapshot = snapshotFields(actual);
   const issues: string[] = [];
   for (const [key, value] of Object.entries(requested) as Array<[keyof TransactionFields, unknown]>) {
     if (value === undefined) continue;
     const have = snapshot[key] ?? null;
-    if ((value ?? null) !== have) issues.push(`${actual.id}: ${key} is ${JSON.stringify(have)}, expected ${JSON.stringify(value ?? null)}`);
+    if (canonicalJson(value ?? null) !== canonicalJson(have)) {
+      issues.push(
+        key === "subtransactions"
+          ? `${actual.id}: its split lines differ from the expected ones`
+          : `${actual.id}: ${key} is ${JSON.stringify(have)}, expected ${JSON.stringify(value ?? null)}`,
+      );
+    }
   }
   return issues;
+}
+
+/** How split lines are compared with a request: their allocations, ignoring line IDs and order. */
+function allocations(lines: ReadonlyArray<{ amount: number; category_id?: string | null; payee_id?: string | null; memo?: string | null }>): string[] {
+  return lines.map((l) => canonicalJson({ amount: l.amount, category_id: l.category_id ?? null, payee_id: l.payee_id ?? null, memo: l.memo ?? null })).sort();
+}
+
+/** Whether a created or updated transaction's split lines match the requested ones. */
+export function splitMismatches(requested: readonly SaveSubTransactionBody[] | undefined, actual: Transaction): string[] {
+  if (!requested) return [];
+  const live = (actual.subtransactions ?? []).filter((s) => !s.deleted);
+  const want = allocations(requested);
+  const have = allocations(live);
+  return canonicalJson(want) === canonicalJson(have) ? [] : [`${actual.id}: split lines are ${have.length} allocation(s) that differ from the ${want.length} requested`];
 }
 
 /**
@@ -218,6 +292,43 @@ export async function fetchByIds(client: YnabClient, budgetId: string, ids: read
   return found;
 }
 
+/**
+ * Current state of transactions for an undo, in as few requests as possible: one plan-wide read
+ * from the earliest known date, then single reads only for IDs that read did not return (deleted
+ * or older ones). A transaction YNAB no longer has maps to null.
+ */
+export async function readForUndo(
+  client: YnabClient,
+  budgetId: string,
+  ids: readonly string[],
+  knownDates: ReadonlyArray<string | undefined>,
+  now: number,
+): Promise<Map<string, Transaction | null>> {
+  const found = new Map<string, Transaction | null>();
+  if (ids.length > 1) {
+    const dates = knownDates.filter((d): d is string => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+    const since = dates.length === ids.length ? (dates[0] as string) : addDays(todayUtc(now), -365);
+    try {
+      const { transactions } = await api.listTransactions(client, budgetId, { kind: "plan" }, { since_date: since });
+      const wanted = new Set(ids);
+      for (const t of transactions) if (wanted.has(t.id)) found.set(t.id, t);
+    } catch (error) {
+      // Too large to read in one response: fall back to single reads within the request budget.
+      if (!(error instanceof SafetyError)) throw error;
+    }
+  }
+  for (const id of ids) {
+    if (found.has(id)) continue;
+    try {
+      found.set(id, await api.getTransaction(client, budgetId, id));
+    } catch (error) {
+      if (error instanceof YnabApiError && error.status === 404) found.set(id, null);
+      else throw error;
+    }
+  }
+  return found;
+}
+
 /** Refuse keys a tool does not understand, so a misspelt field is never silently ignored. */
 export function assertKnownKeys(value: unknown, allowed: readonly string[], at: string): void {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new InputError(`${at} must be an object.`);
@@ -232,7 +343,6 @@ export function receiptFields(body: SaveTransactionBody): unknown {
     date: body.date,
     amount: body.amount,
     payee_id: body.payee_id ?? null,
-    payee_name: body.payee_name ?? null,
     category_id: body.category_id ?? null,
     memo: body.memo ?? null,
     subtransactions: body.subtransactions ?? null,

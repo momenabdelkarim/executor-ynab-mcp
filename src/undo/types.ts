@@ -6,7 +6,21 @@
 import type { SaveScheduledTransactionBody, SaveTransactionBody } from "../ynab/types.ts";
 import type { SavePayeeBody } from "../ynab/api.ts";
 
-/** Transaction fields an undo restores and checks. */
+/** One split line as an undo snapshot records it. */
+export interface SubtransactionSnapshot {
+  id: string;
+  amount: number;
+  category_id: string | null;
+  payee_id: string | null;
+  memo: string | null;
+  transfer_account_id: string | null;
+}
+
+/**
+ * Transaction fields an undo restores and checks. The first group can be restored; the second
+ * (`RESTORABLE_FIELDS` excludes them) is only checked, so an undo refuses when a split was edited,
+ * a bank import was matched, or a transfer link changed since the original write.
+ */
 export interface TransactionFields {
   account_id?: string;
   date?: string;
@@ -17,7 +31,18 @@ export interface TransactionFields {
   cleared?: string;
   approved?: boolean;
   flag_color?: string | null;
+  import_id?: string | null;
+  matched_transaction_id?: string | null;
+  transfer_account_id?: string | null;
+  transfer_transaction_id?: string | null;
+  subtransactions?: SubtransactionSnapshot[];
 }
+
+/** Fields an undo may write back with a PATCH. */
+export const RESTORABLE_FIELDS = ["account_id", "date", "amount", "payee_id", "category_id", "memo", "cleared", "approved", "flag_color"] as const;
+
+/** Fields an undo only compares, to refuse when linked or split data changed. */
+export const GUARD_FIELDS = ["import_id", "matched_transaction_id", "transfer_account_id", "transfer_transaction_id", "subtransactions"] as const;
 
 export type UndoPlan =
   | {

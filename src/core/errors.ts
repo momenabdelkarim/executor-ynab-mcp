@@ -1,6 +1,8 @@
 /**
- * Error types. Every message is written for the person or agent calling the tool, and none ever
- * carries a credential: YNAB error details pass through `sanitize` first.
+ * Error types. Every message is written by this app for the person or agent calling the tool. No
+ * message ever carries a credential, and none carries YNAB's own error prose: an upstream error
+ * body is reduced to its HTTP status and, when it is one YNAB documents, its error ID, and the
+ * text shown is this app's own. So an upstream error cannot smuggle instructions to the agent.
  */
 
 /** Invalid tool input. Nothing was sent to YNAB. */
@@ -18,21 +20,53 @@ export class PreviewError extends Error {
   override readonly name = "PreviewError";
 }
 
-/** YNAB answered with an error status. */
+/**
+ * YNAB error IDs from the API documentation, each with a message written here. Anything else YNAB
+ * sends is reported as "unrecognized" and its text is dropped.
+ */
+const YNAB_ERRORS: Readonly<Record<string, string>> = {
+  "400": "YNAB rejected the request as invalid (bad_request). Check the exact IDs, amounts and fields.",
+  "401": "YNAB rejected the credential (not_authorized). Reconnect YNAB in Executor.",
+  "403.1": "The YNAB subscription has lapsed (subscription_lapsed).",
+  "403.2": "The YNAB trial has expired (trial_expired).",
+  "403.3": "The YNAB credential is not allowed to do this (unauthorized_scope).",
+  "403.4": "The request would exceed YNAB's data limit (data_limit_reached).",
+  "404.1": "YNAB has no such endpoint (not_found).",
+  "404.2": "YNAB has no such resource (resource_not_found). Check the exact IDs.",
+  "409": "YNAB refused the request because it conflicts with existing data (conflict).",
+  "429": "YNAB's rate limit was reached (too_many_requests).",
+  "500": "YNAB had an internal error (internal_server_error).",
+  "503": "YNAB is temporarily unavailable (service_unavailable).",
+};
+
+/** Statuses where YNAB refused a request before applying it. Any other failure of a write is uncertain. */
+export const DEFINITIVE_REJECTION_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 409, 422, 429]);
+
+function statusMessage(status: number): string {
+  if (status === 422) return "YNAB could not process the request (unprocessable).";
+  if (status >= 500) return `YNAB failed with a server error (${status}).`;
+  return `YNAB answered with status ${status}.`;
+}
+
+/** YNAB answered with an error status. Only the status and an allowlisted error ID are kept. */
 export class YnabApiError extends Error {
   override readonly name = "YnabApiError";
   readonly status: number;
+  /** A documented YNAB error ID such as "404.2", or "unrecognized". */
   readonly errorId: string;
-  readonly errorName: string;
   readonly method: string;
-  constructor(status: number, errorId: string, errorName: string, detail: string, method: string) {
-    super(
-      `YNAB API ${method} failed with ${status} ${errorName || "error"}: ${sanitize(detail || "no detail")}` +
-        (method !== "GET" ? " The write was not retried." : ""),
-    );
+  constructor(status: number, upstreamErrorId: unknown, method: string) {
+    const known = typeof upstreamErrorId === "string" && Object.hasOwn(YNAB_ERRORS, upstreamErrorId) ? upstreamErrorId : null;
+    const text = known ? (YNAB_ERRORS[known] as string) : statusMessage(status);
+    const write = method !== "GET";
+    const outcome = !write
+      ? ""
+      : DEFINITIVE_REJECTION_STATUSES.has(status)
+        ? " YNAB refused the write, so nothing was changed. It was not retried."
+        : " The write may or may not have been applied. It was not retried: check current state before trying again.";
+    super(`YNAB API ${method} failed with HTTP ${status}${known ? ` (error ${known})` : ""}: ${text}${outcome}`);
     this.status = status;
-    this.errorId = errorId;
-    this.errorName = errorName;
+    this.errorId = known ?? "unrecognized";
     this.method = method;
   }
 }
@@ -43,14 +77,30 @@ export class RateLimitError extends Error {
   constructor(method: string) {
     super(
       "YNAB rate limit reached (200 requests per rolling hour per token). Wait before trying again." +
-        (method !== "GET" ? " The write was not sent again." : ""),
+        (method !== "GET" ? " The write was refused by YNAB and was not sent again." : ""),
     );
   }
 }
 
-/** The request may or may not have reached YNAB (network failure or timeout). */
+/** The request may or may not have been applied by YNAB (network failure, timeout, unreadable answer). */
 export class UncertainOutcomeError extends Error {
   override readonly name = "UncertainOutcomeError";
+}
+
+/**
+ * Whether a failed write is known not to have changed anything in YNAB: it was refused locally
+ * before it was sent (input, safety and preview errors are only ever thrown before dispatch), or
+ * YNAB refused it with a definitive 4xx status. Every other failure after dispatch is uncertain.
+ */
+export function isDefinitiveRejection(error: unknown): boolean {
+  if (error instanceof InputError || error instanceof SafetyError || error instanceof PreviewError) return true;
+  if (error instanceof RateLimitError) return true;
+  return error instanceof YnabApiError && DEFINITIVE_REJECTION_STATUSES.has(error.status);
+}
+
+/** Whether a failure leaves the outcome of a write unknown. */
+export function isUncertain(error: unknown): boolean {
+  return !isDefinitiveRejection(error);
 }
 
 const REDACTIONS: Array<[RegExp, string]> = [

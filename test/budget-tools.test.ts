@@ -100,7 +100,7 @@ describe("categories", () => {
     h.ynab.fail("PATCH", new RegExp(`/categories/${IDS.dining}$`), 400);
     await expect(
       h.mutate(moveCategoryBudget, { budget_id: IDS.plan, month: "2026-12-01", from_category_id: IDS.groceries, to_category_id: IDS.dining, amount: "50.00" }),
-    ).rejects.toThrow(/were reversed/);
+    ).rejects.toThrow(/put back.*Net effect: nothing moved/);
     expect(h.ynab.monthAmounts(h.ynab.plan(), "2026-12-01", IDS.groceries).budgeted).toBe(600_000);
     expect(h.ynab.writes()).toHaveLength(3);
   });
@@ -117,8 +117,8 @@ describe("categories", () => {
     };
     await expect(
       h.mutate(moveCategoryBudget, { budget_id: IDS.plan, month: "2026-12-01", from_category_id: IDS.groceries, to_category_id: IDS.dining, amount: "50.00" }),
-    ).rejects.toThrow(/PARTIAL WRITE.*Undo journal entry/);
-    expect(h.db.count("undo_journal", "summary LIKE 'PARTIAL move%'")).toBe(1);
+    ).rejects.toThrow(/PARTIAL MOVE.*Undo journal entry/);
+    expect(h.db.count("undo_journal", "summary LIKE 'PARTIAL move%' AND status = 'recorded'")).toBe(1);
   });
 
   it("creates and updates categories and groups", async () => {

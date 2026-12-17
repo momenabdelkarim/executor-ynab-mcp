@@ -1,5 +1,5 @@
 /**
- * Single-use preview tokens in app SQLite. A dry run stores the SHA-256 of a random token with
+ * Single-use preview tokens in app SQLite. A preview (mode "preview") stores the SHA-256 of a random token with
  * the fingerprint of the exact write it previewed (tool, account, plan, entity IDs, amounts and
  * the fresh state they were computed from). Executing with the token claims it once, before the
  * fingerprint is compared, so a token can never be used twice, even after a mismatch.
@@ -80,12 +80,12 @@ export async function claimPreview(sql: Sql, owner: string, now: number, token: 
     case "claimed":
       return outcome.fingerprint;
     case "missing":
-      throw new PreviewError("Unknown preview_token for this account. Run the tool again with dry_run: true to get a new one.");
+      throw new PreviewError('Unknown preview_token for this account. Run the tool again with mode: "preview" to get a new one.');
     case "used":
-      throw new PreviewError("This preview_token was already used. Preview tokens are single-use; run a new dry run.");
+      throw new PreviewError("This preview_token was already used. Preview tokens are single-use; preview again.");
     case "expired":
-      throw new PreviewError("This preview_token expired. Run a new dry run and execute within 10 minutes.");
+      throw new PreviewError("This preview_token expired. Preview again and execute within 10 minutes.");
     case "other_tool":
-      throw new PreviewError("This preview_token was issued for a different tool or plan. It is now spent; run a new dry run.");
+      throw new PreviewError("This preview_token was issued for a different tool or plan. It is now spent; preview again.");
   }
 }

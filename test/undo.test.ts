@@ -39,7 +39,7 @@ describe("undo journal storage", () => {
   it("lists, filters and reads entries through the tools", async () => {
     const h = harness();
     await h.mutate(updateTransaction, { budget_id: IDS.plan, transaction_id: uid(601), memo: "one" });
-    await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00" });
+    await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00", payee_id: IDS.grocer });
     const history = await h.query(listUndoHistory, {});
     expect(history.total).toBe(2);
     expect(history.entries[0].undo_tool).toBe("undo_create_by_delete");
@@ -137,7 +137,7 @@ describe("undo_operation", () => {
 
   it("refuses entries that need the approval-gated tool", async () => {
     const h = harness();
-    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00" });
+    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00", payee_id: IDS.grocer });
     await expect(h.mutate(undoOperation, { entry_id: created.undo_entry_id })).rejects.toThrow(/undo_create_by_delete/);
     expect(h.ynab.transaction(created.transaction.id)?.deleted).toBe(false);
   });
@@ -174,7 +174,7 @@ describe("undo_operation", () => {
 describe("undo_create_by_delete", () => {
   it("deletes what a create made", async () => {
     const h = harness();
-    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00" });
+    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00", payee_id: IDS.grocer });
     const preview = await h.query(previewUndo, { entry_id: created.undo_entry_id });
     expect(preview.approval_required).toBe(true);
     expect(preview.requests).toEqual([{ method: "DELETE", path: `/plans/${IDS.plan}/transactions/${created.transaction.id}` }]);
@@ -191,7 +191,7 @@ describe("undo_create_by_delete", () => {
 
   it("refuses when the created transaction was edited since", async () => {
     const h = harness();
-    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00" });
+    const created = await h.mutate(createTransaction, { budget_id: IDS.plan, account_id: IDS.checking, date: "2026-12-16", amount: "-3.00", payee_id: IDS.grocer });
     h.ynab.transaction(created.transaction.id)!.amount = -4000;
     await expect(h.mutate(undoCreateByDelete, { entry_id: created.undo_entry_id })).rejects.toThrow(/edited since it was created/);
     expect(h.ynab.transaction(created.transaction.id)?.deleted).toBe(false);

@@ -100,10 +100,42 @@ export function toMilliunits(amount: AmountInput, decimalDigits: number, options
   return result === 0 ? 0 : result;
 }
 
-/** Check a batch's summed absolute amount against the batch cap. */
-export function assertBatchTotal(milliunits: readonly number[], decimalDigits: number): void {
+/** Whether a currency's decimal digits are ones this app can parse exactly (0 to 3). */
+export function isSupportedDigits(decimalDigits: unknown): decimalDigits is number {
+  return typeof decimalDigits === "number" && Number.isInteger(decimalDigits) && decimalDigits >= 0 && decimalDigits <= MILLIUNIT_DIGITS;
+}
+
+/** Summed absolute value of milliunit amounts, exactly. */
+export function absoluteTotal(milliunits: readonly number[]): bigint {
+  return milliunits.reduce((sum, value) => sum + BigInt(Math.abs(value)), 0n);
+}
+
+/**
+ * The money one transaction moves: its own amount or, for a split, the summed absolute value of
+ * its lines, whichever is larger. A split of +X and -X nets to zero but still moves 2X between
+ * categories, so caps apply to this, never to the net amount alone.
+ */
+export function exposure(amount: number, lines: readonly number[] = []): bigint {
+  const own = BigInt(Math.abs(amount));
+  const split = absoluteTotal(lines);
+  return split > own ? split : own;
+}
+
+/** Check one transaction's exposure (see `exposure`) against the per-item cap. */
+export function assertItemExposure(total: bigint, decimalDigits: number, field: string): void {
   const digits = normalizeDigits(decimalDigits);
-  const total = milliunits.reduce((sum, value) => sum + BigInt(Math.abs(value)), 0n);
+  const cap = LIMITS.maxAbsUnits(digits) * 1000n;
+  if (total > cap) {
+    throw new SafetyError(
+      `${field} move ${formatMilliunits(Number(total), digits)} in total (summed absolute split lines), above the safety cap of ${formatMilliunits(Number(cap), digits)} per item for this currency.`,
+    );
+  }
+}
+
+/** Check a batch's summed exposure (absolute amounts, split lines counted line by line) against the batch cap. */
+export function assertBatchTotal(milliunits: readonly (number | bigint)[], decimalDigits: number): void {
+  const digits = normalizeDigits(decimalDigits);
+  const total = milliunits.reduce<bigint>((sum, value) => sum + (typeof value === "bigint" ? (value < 0n ? -value : value) : BigInt(Math.abs(value))), 0n);
   const cap = LIMITS.maxAbsUnits(digits) * 1000n * LIMITS.maxBatchTotalFactor;
   if (total > cap) {
     throw new SafetyError(

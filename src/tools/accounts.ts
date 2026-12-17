@@ -1,5 +1,4 @@
 /** Account tools. */
-import { boolean, object } from "apps";
 import { InputError } from "../core/errors.ts";
 import { toMilliunits } from "../core/money.ts";
 import { ACCOUNT_TYPES, boundedText, exactId, oneOf, readBudgetId, serverKnowledge, writeBudgetId } from "../core/validate.ts";
@@ -8,7 +7,7 @@ import { ynabPath } from "../ynab/client.ts";
 import { describeAmount, formatAccount } from "../ynab/format.ts";
 import type { Account } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
-import { amount, budgetIdRead, budgetIdWrite, enumOf, id, lastKnowledge, previewFields, text } from "./schemas.ts";
+import { amount, boolean, budgetIdRead, budgetIdWrite, enumOf, id, lastKnowledge, object, text, writeInput } from "./schemas.ts";
 import { runWrite } from "./write.ts";
 
 export const listAccounts = defineQuery({
@@ -46,13 +45,12 @@ export const createAccount = defineMutation({
   name: "create_account",
   title: "Create account",
   description:
-    "Create an unlinked account with an opening balance. YNAB's API cannot delete accounts, so this is journaled for audit only (close it in YNAB to reverse). Supports dry_run/preview_token.",
-  input: object({
+    "Create an unlinked account with an opening balance. YNAB's API cannot delete accounts, so this is journaled for audit only (close it in YNAB to reverse). Preview first (mode: \"preview\"), then execute with the preview_token.",
+  input: writeInput({
     budget_id: budgetIdWrite(),
     name: text(200, "Account name."),
     type: enumOf(ACCOUNT_TYPES, "Account type."),
     balance: amount("Opening balance (negative for a credit card or liability balance)."),
-    ...previewFields,
   }),
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);

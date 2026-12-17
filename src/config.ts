@@ -32,11 +32,21 @@ export const LIMITS = {
 
   /** Undo journal entries kept per account; older entries are pruned on every write. */
   undoMaxEntries: 200,
-  /** Largest serialized undo journal entry. Far below SQLite's 2 MB row limit. */
+  /**
+   * Largest undo journal row, counting every stored column (IDs, summary, note, undo plan,
+   * snapshots, progress) in UTF-8 bytes. Far below SQLite's 2 MB row limit.
+   */
   undoMaxEntryBytes: 256 * 1024,
+  /** Longest journal note, in characters (notes grow when an undo fails). */
+  undoMaxNoteChars: 4000,
 
   /** A create identical to one made this recently is refused unless `allow_duplicate` is set. */
   duplicateWindowMs: 15 * 60 * 1000,
+  /**
+   * Most duplicate-protection receipts kept per account, whatever their age. When full, the oldest
+   * completed receipts go first; pending and uncertain ones are kept longest.
+   */
+  maxReceiptsPerOwner: 500,
 
   /** Default and maximum rows a list tool returns. */
   defaultRows: 100,

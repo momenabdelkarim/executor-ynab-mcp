@@ -5,8 +5,9 @@ import {
   exactIdList,
   flagColor,
   importId,
-  payeeName,
-  previewMode,
+  refusePayeeName,
+  strictBoolean,
+  writeMode,
   readBudgetId,
   readMonth,
   readTransactionId,
@@ -101,9 +102,16 @@ describe("dates and months", () => {
 });
 
 describe("other inputs", () => {
-  it("refuses transfer payee names", () => {
-    expect(() => payeeName("Transfer : Savings")).toThrow(SafetyError);
-    expect(payeeName("Grocer")).toBe("Grocer");
+  it("refuses payee names on writes: exact payee_id only", () => {
+    expect(() => refusePayeeName({ payee_name: "Grocer" }, "transaction")).toThrow(/payee_id/);
+    expect(() => refusePayeeName({ payee_id: ID }, "transaction")).not.toThrow();
+  });
+
+  it("accepts only JSON booleans for flags", () => {
+    expect(strictBoolean(true, "approved")).toBe(true);
+    expect(strictBoolean(undefined, "approved")).toBeUndefined();
+    expect(() => strictBoolean("false", "approved")).toThrow(/JSON boolean/);
+    expect(() => strictBoolean(0, "approved")).toThrow(InputError);
   });
 
   it("clears flags with null or empty string", () => {
@@ -113,12 +121,15 @@ describe("other inputs", () => {
     expect(() => flagColor("pink")).toThrow(InputError);
   });
 
-  it("chooses the preview mode", () => {
-    expect(previewMode({})).toBe("direct");
-    expect(previewMode({ dry_run: true })).toBe("dry_run");
-    expect(previewMode({ preview_token: "a".repeat(64) })).toBe("execute_preview");
-    expect(() => previewMode({ dry_run: true, preview_token: "a".repeat(64) })).toThrow(InputError);
-    expect(() => previewMode({ preview_token: "short" })).toThrow(InputError);
+  it("requires an explicit write mode", () => {
+    expect(() => writeMode({})).toThrow(/mode/);
+    expect(() => writeMode({ dry_run: true } as never)).toThrow(/mode/);
+    expect(writeMode({ mode: "preview" })).toBe("preview");
+    expect(writeMode({ mode: "execute", preview_token: "a".repeat(64) })).toBe("execute");
+    expect(() => writeMode({ mode: "execute" })).toThrow(/preview_token/);
+    expect(() => writeMode({ mode: "preview", preview_token: "a".repeat(64) })).toThrow(InputError);
+    expect(() => writeMode({ mode: "execute", preview_token: "short" })).toThrow(InputError);
+    expect(() => writeMode({ mode: "direct" })).toThrow(InputError);
   });
 });
 

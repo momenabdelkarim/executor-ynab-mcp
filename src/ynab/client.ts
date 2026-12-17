@@ -2,7 +2,14 @@
  * The only way this app talks to YNAB. It sends requests to https://api.ynab.com/v1 only,
  * URL-encodes every path segment, never follows redirects, bounds time and response size, and
  * never retries a write: not on 429, not on 5xx, not on a network failure. GET requests are
- * retried once on 502/503/504 or a network failure. Error messages never include credentials.
+ * retried once on 502/503/504 or a network failure. Error messages never include credentials or
+ * YNAB's own error text.
+ *
+ * Response bodies are read as a byte stream with a hard UTF-8 byte cap, and the request's abort
+ * timeout stays armed until the whole body has been read. Once a write has been sent, every
+ * failure other than a definitive YNAB refusal (see `DEFINITIVE_REJECTION_STATUSES`) is reported as
+ * an `UncertainOutcomeError`: an unreadable, oversized or non-JSON answer to a write means YNAB may
+ * well have applied it.
  */
 import { LIMITS } from "../config.ts";
 import { InputError, RateLimitError, SafetyError, UncertainOutcomeError, YnabApiError, describeError } from "../core/errors.ts";
@@ -21,6 +28,8 @@ export interface YnabClientOptions {
   timeoutMs?: number;
   /** Override for tests. */
   maxRequests?: number;
+  /** Override for tests. */
+  maxResponseBytes?: number;
   /** Delay before the single GET retry; tests pass 0. */
   retryDelayMs?: number;
 }
@@ -51,6 +60,71 @@ export function ynabPath(strings: TemplateStringsArray, ...segments: Array<strin
 
 type Query = Record<string, string | number | boolean | undefined | null>;
 
+/** The body was larger than the byte cap. */
+class ResponseTooLarge extends Error {
+  override readonly name = "ResponseTooLarge";
+  constructor() {
+    super("the response is larger than this app reads");
+  }
+}
+
+/** The body did not finish arriving before the request timed out or was cancelled. */
+class BodyTimeout extends Error {
+  override readonly name = "BodyTimeout";
+  constructor() {
+    super("the response body did not finish arriving before the request timed out or was cancelled");
+  }
+}
+
+type Exchange =
+  | { sent: false; error: unknown }
+  | { sent: true; response: Response; body: { ok: true; text: string } | { ok: false; error: unknown } };
+
+/**
+ * Read a response body as UTF-8 with a hard byte cap, giving up when `signal` aborts. The body is
+ * consumed chunk by chunk, so an oversized answer is cut off at the cap instead of buffered whole.
+ */
+export async function readBoundedText(response: Response, signal: AbortSignal, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ResponseTooLarge();
+  }
+  const stream = response.body;
+  if (!stream) return "";
+  const reader = stream.getReader();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new BodyTimeout());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  aborted.catch(() => undefined);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new ResponseTooLarge();
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
 export class YnabClient {
   private requestCount = 0;
   /** The most recent `X-Rate-Limit` reading, such as 36/200. */
@@ -67,6 +141,16 @@ export class YnabClient {
   /** How many requests this client has sent. */
   get requestsMade(): number {
     return this.requestCount;
+  }
+
+  /** The most requests this client may send in one tool call. */
+  get maxRequests(): number {
+    return this.options.maxRequests ?? LIMITS.maxRequestsPerCall;
+  }
+
+  /** How many more requests this tool call may send. */
+  get remainingRequests(): number {
+    return Math.max(0, this.maxRequests - this.requestCount);
   }
 
   get<T>(path: string, query?: Query): Promise<T> {
@@ -105,23 +189,21 @@ export class YnabClient {
 
   private async request<T>(method: HttpMethod, path: string, body?: unknown, query?: Query): Promise<T> {
     const url = this.buildUrl(path, query);
-    const attempts = method === "GET" ? 2 : 1;
+    const write = method !== "GET";
+    const attempts = write ? 1 : 2;
     for (let attempt = 1; ; attempt++) {
-      const maxRequests = this.options.maxRequests ?? LIMITS.maxRequestsPerCall;
-      if (this.requestCount >= maxRequests) {
+      if (this.requestCount >= this.maxRequests) {
         throw new SafetyError(
-          `This call would need more than ${maxRequests} YNAB requests; narrow it (fewer IDs, a shorter date range) to protect the 200 requests/hour limit.`,
+          `This call would need more than ${this.maxRequests} YNAB requests; narrow it (fewer IDs, a shorter date range) to protect the 200 requests/hour limit.`,
         );
       }
       this.requestCount++;
-      let response: Response;
-      try {
-        response = await this.send(method, url, body);
-      } catch (error) {
-        if (method !== "GET") {
+      const exchange = await this.exchange(method, url, body);
+      if (!exchange.sent) {
+        if (write) {
           this.writes.push({ method, path, status: "network_error" });
           throw new UncertainOutcomeError(
-            `The ${method} request to YNAB failed before a response arrived (${describeError(error)}). ` +
+            `The ${method} request to YNAB failed before a response arrived (${describeError(exchange.error)}). ` +
               "It may or may not have been applied. It was not retried: check current state before trying again.",
           );
         }
@@ -129,28 +211,55 @@ export class YnabClient {
           await this.pause();
           continue;
         }
-        throw new Error(`YNAB request failed: ${describeError(error)}`);
+        throw new Error(`YNAB request failed: ${describeError(exchange.error)}`);
       }
+      const { response } = exchange;
       this.readRateLimit(response);
-      if (method !== "GET") this.writes.push({ method, path, status: response.status });
+      if (write) this.writes.push({ method, path, status: response.status });
 
       if (response.status >= 300 && response.status < 400) {
+        if (write) {
+          throw new UncertainOutcomeError(
+            `YNAB answered the ${method} with a redirect (${response.status}). It was not followed, and the write may or may not have been applied: check current state before trying again.`,
+          );
+        }
         throw new SafetyError(`YNAB answered with an unexpected redirect (${response.status}); it was not followed.`);
       }
       if (response.status === 429) throw new RateLimitError(method);
       if (!response.ok) {
-        if (method === "GET" && attempt < attempts && [502, 503, 504].includes(response.status)) {
+        if (!write && attempt < attempts && [502, 503, 504].includes(response.status)) {
           await this.pause();
           continue;
         }
-        const detail = await this.readError(response);
-        throw new YnabApiError(response.status, detail.id, detail.name, detail.detail, method);
+        throw new YnabApiError(response.status, exchange.body.ok ? errorIdOf(exchange.body.text) : undefined, method);
       }
-      return (await this.readJson(response)) as T;
+      if (!exchange.body.ok) {
+        const reason = describeBodyFailure(exchange.body.error);
+        if (write) throw this.unreadableWrite(method, response.status, reason);
+        if (exchange.body.error instanceof ResponseTooLarge) throw new SafetyError("YNAB returned a response larger than this app reads; narrow the request.");
+        throw new Error(`YNAB's response could not be read (${reason}).`);
+      }
+      try {
+        return JSON.parse(exchange.body.text) as T;
+      } catch {
+        if (write) throw this.unreadableWrite(method, response.status, "it is not JSON");
+        throw new Error(`YNAB returned a response that is not JSON (status ${response.status}).`);
+      }
     }
   }
 
-  private async send(method: HttpMethod, url: string, body: unknown): Promise<Response> {
+  private unreadableWrite(method: HttpMethod, status: number, reason: string): UncertainOutcomeError {
+    return new UncertainOutcomeError(
+      `YNAB answered the ${method} with status ${status}, but its response could not be read (${reason}). ` +
+        "The write was probably applied. It was not retried: check current state before trying again.",
+    );
+  }
+
+  /**
+   * Send one request and read its whole body under one abort timer, so a body that never finishes
+   * arriving still times out.
+   */
+  private async exchange(method: HttpMethod, url: string, body: unknown): Promise<Exchange> {
     const controller = new AbortController();
     const outer = this.options.signal;
     const onAbort = () => controller.abort();
@@ -164,7 +273,22 @@ export class YnabClient {
         headers["content-type"] = "application/json";
         init.body = JSON.stringify(body);
       }
-      return await this.options.fetch(url, init);
+      let response: Response;
+      try {
+        response = await this.options.fetch(url, init);
+      } catch (error) {
+        return { sent: false, error };
+      }
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
+        return { sent: true, response, body: { ok: true, text: "" } };
+      }
+      try {
+        const text = await readBoundedText(response, controller.signal, this.options.maxResponseBytes ?? LIMITS.maxResponseBytes);
+        return { sent: true, response, body: { ok: true, text } };
+      } catch (error) {
+        return { sent: true, response, body: { ok: false, error } };
+      }
     } finally {
       clearTimeout(timer);
       outer?.removeEventListener("abort", onAbort);
@@ -181,39 +305,20 @@ export class YnabClient {
     const match = header ? /^(\d+)\/(\d+)$/.exec(header.trim()) : null;
     if (match) this.rateLimit = { used: Number(match[1]), limit: Number(match[2]) };
   }
+}
 
-  private async readText(response: Response): Promise<string> {
-    const length = Number(response.headers.get("content-length") ?? "0");
-    if (length > LIMITS.maxResponseBytes) {
-      throw new SafetyError("YNAB returned a response larger than this app reads; narrow the request.");
-    }
-    const text = await response.text();
-    if (text.length > LIMITS.maxResponseBytes) {
-      throw new SafetyError("YNAB returned a response larger than this app reads; narrow the request.");
-    }
-    return text;
-  }
+function describeBodyFailure(error: unknown): string {
+  if (error instanceof ResponseTooLarge || error instanceof BodyTimeout) return error.message;
+  if (error instanceof TypeError) return "it is not valid UTF-8 or the connection dropped while it was read";
+  return "reading it failed";
+}
 
-  private async readJson(response: Response): Promise<unknown> {
-    const text = await this.readText(response);
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error(`YNAB returned a response that is not JSON (status ${response.status}).`);
-    }
-  }
-
-  private async readError(response: Response): Promise<{ id: string; name: string; detail: string }> {
-    try {
-      const parsed = JSON.parse(await this.readText(response)) as { error?: { id?: unknown; name?: unknown; detail?: unknown } };
-      const error = parsed?.error ?? {};
-      return {
-        id: typeof error.id === "string" ? error.id : String(response.status),
-        name: typeof error.name === "string" ? error.name : "",
-        detail: typeof error.detail === "string" ? error.detail : "",
-      };
-    } catch {
-      return { id: String(response.status), name: "", detail: "" };
-    }
+/** The `error.id` of a YNAB error body, and nothing else from it. */
+function errorIdOf(text: string): unknown {
+  try {
+    const parsed = JSON.parse(text) as { error?: { id?: unknown } } | null;
+    return parsed?.error?.id;
+  } catch {
+    return undefined;
   }
 }
