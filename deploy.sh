@@ -59,8 +59,9 @@ APP_ID="${EXECUTOR_APP_ID:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-# The only paths that are uploaded.
-RUNTIME_PATHS=(index.ts LICENSE README.md src migrations)
+# The only paths that are uploaded. skills/ holds the packaged agent skills (skills/<name>/SKILL.md),
+# which defineApp loads because index.ts declares no explicit `skills`.
+RUNTIME_PATHS=(index.ts LICENSE README.md src migrations skills)
 
 if ! command -v executor >/dev/null 2>&1; then
   echo "The Executor CLI is not installed. Install it with: npm i -g executor@beta" >&2

@@ -52,13 +52,13 @@ What the main tools do:
 
    If `executor apps framework` prints a different version, pin that version instead (`npm install --save-exact apps@<version>`), then run `npm run check`.
 
-2. **Deploy.** Run `./deploy.sh --org <your-org-slug>` (or set `EXECUTOR_ORG`; there is no default organization). It refuses to run if the deployable paths have uncommitted or untracked changes or contain symlinks, runs the typecheck and tests, checks the framework version, and exports only the committed runtime files (`index.ts`, `LICENSE`, `README.md`, `src/`, `migrations/`) with `git archive`, plus a `package.json` with runtime dependencies only. Then it creates the app and deploys it. The same steps by hand:
+2. **Deploy.** Run `./deploy.sh --org <your-org-slug>` (or set `EXECUTOR_ORG`; there is no default organization). It refuses to run if the deployable paths have uncommitted or untracked changes or contain symlinks, runs the typecheck and tests, checks the framework version, and exports only the committed runtime files (`index.ts`, `LICENSE`, `README.md`, `src/`, `migrations/`, `skills/`) with `git archive`, plus a `package.json` with runtime dependencies only. Then it creates the app and deploys it. The same steps by hand:
 
    ```bash
    npm ci && npm run check
    ORG=<your-org-slug>
    STAGE="$(mktemp -d)"
-   git archive --format=tar HEAD -- index.ts LICENSE README.md src migrations | tar -x -C "$STAGE"
+   git archive --format=tar HEAD -- index.ts LICENSE README.md src migrations skills | tar -x -C "$STAGE"
    git show HEAD:package.json | node -e '
      const pkg = JSON.parse(require("fs").readFileSync(0, "utf8"));
      const out = { name: pkg.name, version: pkg.version, private: true, description: pkg.description, license: pkg.license, type: pkg.type, dependencies: pkg.dependencies };
@@ -136,6 +136,7 @@ src/store/             undo journal, preview tokens, duplicate receipts (app SQL
 src/undo/              undo plans and the engine that turns them into checked requests
 src/tools/             the 59 tools, grouped by area
 migrations/            SQLite schema (one statement per file)
+skills/ynab/SKILL.md   agent skill: what YNAB is for and how to use it (loaded by defineApp)
 test/                  vitest suites and the fake YNAB + SQLite helpers
 ```
 
