@@ -1,0 +1,134 @@
+import { describe, expect, it } from "vitest";
+import { InputError, SafetyError, sanitize } from "../src/core/errors.ts";
+import {
+  exactId,
+  exactIdList,
+  flagColor,
+  importId,
+  payeeName,
+  previewMode,
+  readBudgetId,
+  readMonth,
+  readTransactionId,
+  scheduledDate,
+  transactionDate,
+  writeBudgetId,
+  writeMonth,
+} from "../src/core/validate.ts";
+import { START } from "./helpers/harness.ts";
+import { uid } from "./helpers/fake-ynab.ts";
+
+const ID = uid(42);
+
+describe("exact IDs", () => {
+  it("writes refuse plan aliases and anything that is not a UUID", () => {
+    expect(() => writeBudgetId("last-used")).toThrow(SafetyError);
+    expect(() => writeBudgetId("default")).toThrow(SafetyError);
+    expect(() => writeBudgetId(" Last-Used ")).toThrow(SafetyError);
+    expect(() => writeBudgetId("My Budget")).toThrow(InputError);
+    expect(() => writeBudgetId(undefined)).toThrow(InputError);
+    expect(writeBudgetId(ID.toUpperCase())).toBe(ID);
+  });
+
+  it("reads accept the aliases", () => {
+    expect(readBudgetId("last-used")).toBe("last-used");
+    expect(readBudgetId("default")).toBe("default");
+    expect(() => readBudgetId("Household")).toThrow(InputError);
+  });
+
+  it("never accepts names in place of IDs", () => {
+    expect(() => exactId("category", "Groceries")).toThrow(/Names are not accepted/);
+    expect(() => exactId("payee", `${ID} `)).toThrow(InputError);
+    expect(() => exactId("account", `${ID}x`)).toThrow(InputError);
+    expect(() => exactId("account", 42)).toThrow(InputError);
+    expect(exactId("account", ID)).toBe(ID);
+  });
+
+  it("validates ID lists: non-empty, bounded, no duplicates", () => {
+    expect(() => exactIdList("transaction", [], "ids")).toThrow(InputError);
+    expect(() => exactIdList("transaction", [ID, ID], "ids")).toThrow(/duplicate/);
+    expect(() => exactIdList("transaction", Array.from({ length: 26 }, (_, i) => uid(i + 1)), "ids")).toThrow(SafetyError);
+    expect(exactIdList("transaction", [uid(1), uid(2)], "ids")).toHaveLength(2);
+  });
+
+  it("accepts scheduled occurrence IDs only for reads", () => {
+    expect(readTransactionId(`${ID}_2026-12-24`)).toBe(`${ID}_2026-12-24`);
+    expect(() => exactId("transaction", `${ID}_2026-12-24`)).toThrow(InputError);
+  });
+});
+
+describe("import_id", () => {
+  it("is optional and never generated", () => {
+    expect(importId(undefined)).toBeUndefined();
+    expect(importId(null)).toBeUndefined();
+  });
+
+  it("allows YNAB's format up to 36 characters", () => {
+    expect(importId("YNAB:-12340:2026-12-01:1")).toBe("YNAB:-12340:2026-12-01:1");
+    expect(importId("a".repeat(36))).toHaveLength(36);
+  });
+
+  it("refuses long, empty or unusual values", () => {
+    expect(() => importId("a".repeat(37))).toThrow(/at most 36/);
+    expect(() => importId("")).toThrow(InputError);
+    expect(() => importId("has space")).toThrow(InputError);
+    expect(() => importId("emoji🙂")).toThrow(InputError);
+    expect(() => importId(123)).toThrow(InputError);
+  });
+});
+
+describe("dates and months", () => {
+  it("refuses future transaction dates (one day of time-zone slack)", () => {
+    expect(transactionDate("2026-12-17", START)).toBe("2026-12-17");
+    expect(transactionDate("2026-12-18", START)).toBe("2026-12-18");
+    expect(() => transactionDate("2026-12-19", START)).toThrow(/scheduled/);
+    expect(() => transactionDate("2026-02-30", START)).toThrow(InputError);
+    expect(() => transactionDate("12/01/2026", START)).toThrow(InputError);
+  });
+
+  it("bounds scheduled dates to the next five years", () => {
+    expect(scheduledDate("2027-01-01", START)).toBe("2027-01-01");
+    expect(() => scheduledDate("2026-12-01", START)).toThrow(InputError);
+    expect(() => scheduledDate("2032-12-31", START)).toThrow(/five years/);
+  });
+
+  it('refuses "current" for write months', () => {
+    expect(readMonth("current")).toBe("current");
+    expect(() => writeMonth("current")).toThrow(SafetyError);
+    expect(() => writeMonth("2026-12-15")).toThrow(/first day/);
+    expect(writeMonth("2026-12-01")).toBe("2026-12-01");
+  });
+});
+
+describe("other inputs", () => {
+  it("refuses transfer payee names", () => {
+    expect(() => payeeName("Transfer : Savings")).toThrow(SafetyError);
+    expect(payeeName("Grocer")).toBe("Grocer");
+  });
+
+  it("clears flags with null or empty string", () => {
+    expect(flagColor(null)).toBeNull();
+    expect(flagColor("")).toBeNull();
+    expect(flagColor("red")).toBe("red");
+    expect(() => flagColor("pink")).toThrow(InputError);
+  });
+
+  it("chooses the preview mode", () => {
+    expect(previewMode({})).toBe("direct");
+    expect(previewMode({ dry_run: true })).toBe("dry_run");
+    expect(previewMode({ preview_token: "a".repeat(64) })).toBe("execute_preview");
+    expect(() => previewMode({ dry_run: true, preview_token: "a".repeat(64) })).toThrow(InputError);
+    expect(() => previewMode({ preview_token: "short" })).toThrow(InputError);
+  });
+});
+
+describe("sanitize", () => {
+  it("removes credentials but keeps YNAB IDs", () => {
+    const message = sanitize(`Bearer abc.def-123 authorization: secret exsec2_abcdef token ${"x".repeat(40)} id ${ID} ${ID}_2026-12-24`);
+    expect(message).not.toContain("abc.def-123");
+    expect(message).not.toContain("exsec2_abcdef");
+    expect(message).not.toContain("x".repeat(40));
+    expect(message).toContain(ID);
+    expect(message).toContain(`${ID}_2026-12-24`);
+  });
+});
