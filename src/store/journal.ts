@@ -181,6 +181,14 @@ export function serializeEntry(id: string, owner: string, input: JournalInput, e
  * Call it inside `sql.transaction((tx) => recordEntry(tx, ...))`.
  */
 export function recordEntry(tx: SqlTransaction, owner: string, now: number, id: string, input: JournalInput): string {
+  return insertEntry(tx, owner, now, id, input).id;
+}
+
+/**
+ * `recordEntry`, returning what was stored: the status and the undo tool, which is null when the
+ * entry is not undoable (including when its undo plan was too large to keep).
+ */
+export function insertEntry(tx: SqlTransaction, owner: string, now: number, id: string, input: JournalInput): { id: string; status: EntryStatus; undo_tool: UndoTool | null } {
   const data = serializeEntry(id, owner, input);
   const undoable = data.undo !== null && input.undo !== null;
   const status: EntryStatus = input.uncertain ? "outcome_uncertain" : undoable ? "recorded" : "audit_only";
@@ -202,7 +210,7 @@ export function recordEntry(tx: SqlTransaction, owner: string, now: number, id: 
     data.note,
   );
   pruneEntries(tx, owner);
-  return id;
+  return { id, status, undo_tool: undoable && input.undo ? undoToolFor(input.undo) : null };
 }
 
 /** Keep only the newest `LIMITS.undoMaxEntries` entries for an account. */

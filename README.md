@@ -107,9 +107,9 @@ SQLite rules: no `await` inside `sql.transaction()`, network calls only between 
 
 ## Workflows
 
-Executor workflows can call these tools with `step.runMutation`, which runs a whole mutation as one durable step whose SQLite work commits as one transaction. Two rules follow:
+Executor workflows can call these tools with `step.runMutation`, which runs a whole mutation as one durable step. That step is not one SQLite transaction: statements outside an explicit transaction commit individually, and these tools do their SQLite work (preview claims, duplicate receipts, journal entries) in short synchronous transactions between network calls, each committing on its own. Two rules follow:
 
-- **Do not call financial writes from a workflow that can replay a step.** A write that reached YNAB cannot be rolled back with the step's SQLite transaction, and a replay would send it again. Run a write once, from the MCP client, with its own preview and execute calls.
+- **Do not call financial writes from a workflow that can replay a step.** A write that reached YNAB cannot be rolled back with the step, and a replay would send it again. Run a write once, from the MCP client, with its own preview and execute calls.
 - **Never call one of these tools from inside another operation's SQLite transaction.** Each write does its own short transactions between network calls; nesting them is refused by Executor and would hold a transaction open across a network call.
 
 If you do drive writes from a workflow, make each step exactly one preview or one execute call, check its result before the next step, and treat an `outcome_uncertain` result as a stop: inspect YNAB before doing anything else.

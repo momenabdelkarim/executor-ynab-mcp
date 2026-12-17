@@ -219,7 +219,10 @@ export const moveCategoryBudget = defineMutation({
       const failed = describeError(failure.error);
       const facts = `Observed after the failure: "${from.name}" assigned ${formatMilliunits(fromNow.budgeted, digits)}, "${to.name}" assigned ${formatMilliunits(toNow.budgeted, digits)}.`;
 
-      if (sourceState === "applied" && destinationState === "applied") {
+      // Only a sent second PATCH can explain the destination's new value. If it was never sent
+      // (the first PATCH itself failed), a matching destination is someone else's edit: claiming the
+      // move, or journaling an undo for it, could later overwrite that edit.
+      if (sourceState === "applied" && destinationState === "applied" && failure.completed >= 1) {
         return {
           kind: "applied",
           responses: [{ data: { category: fromNow } }, { data: { category: toNow } }],
@@ -280,7 +283,9 @@ export const moveCategoryBudget = defineMutation({
           uncertain: true,
           before,
           after: observed,
-          note: `Step ${failure.completed + 1} failed: ${failed}. ${facts} These values were not produced by this move alone, so nothing was reversed.`,
+          note: `Step ${failure.completed + 1} failed: ${failed}. ${facts} ${
+            failure.completed === 0 ? `The first write's outcome is unknown and the second was never sent, so "${to.name}"'s value was not set by this move.` : "These values were not produced by this move alone."
+          } Nothing was reversed.`,
         },
         message: `The move failed part way (${failed}), and the categories now hold values this move did not produce (${facts}). Nothing was reversed. Inspect both categories in YNAB before changing anything.`,
       };
@@ -472,7 +477,13 @@ export const createCategoryGroup = defineMutation({
       budget_id: budgetId,
       summary: `Create category group "${name}".`,
       requests: [{ method: "POST", path: ynabPath`/plans/${budgetId}/category_groups`, body: { category_group: { name } } }],
-      finish: ([response]) => ({ category_group: (response as { data: { category_group: CategoryGroup } }).data.category_group }),
+      finish: ([response]) => {
+        const group = (response as { data?: { category_group?: CategoryGroup } } | null)?.data?.category_group;
+        // A 2xx without the new group cannot prove what was created: handle it as an uncertain outcome.
+        if (!group || typeof group !== "object" || typeof group.id !== "string") throw new Error("YNAB returned no category group in a successful response.");
+        return { category_group: group };
+      },
+      verify: (result) => (result.category_group.name === name ? [] : [`name: requested "${name}", YNAB has "${result.category_group.name}"`]),
       journal: (result) => ({ budget_id: budgetId, tool: "create_category_group", summary: `Created category group "${name}".`, undo: null, after: result.category_group }),
     });
   },

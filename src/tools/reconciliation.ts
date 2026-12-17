@@ -12,7 +12,7 @@ import type { ReadServices } from "../services.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { describeAmount, formatAccount, money } from "../ynab/format.ts";
-import { fetchByIds, fieldMismatches, guardFields, snapshotFields } from "../ynab/transactions.ts";
+import { fetchByIds, fieldMismatches, guardFields, savedTransactions, snapshotFields } from "../ynab/transactions.ts";
 import type { Account, Transaction } from "../ynab/types.ts";
 import { defineMutation, defineQuery, type ToolGroup } from "./define.ts";
 import { amount, budgetIdRead, budgetIdWrite, date, id, ids, integer, object, writeInput } from "./schemas.ts";
@@ -237,8 +237,8 @@ export const clearTransactions = defineMutation({
       state: { transactions: rows.map(snapshotFields), expected_total: input.expected_total === undefined ? null : total },
       details: { transactions: rows.map((t) => brief(t, digits)) },
       finish: ([response]) => {
-        const data = (response as { data: api.SaveTransactionsResult }).data;
-        const updated = data.transactions ?? (data.transaction ? [data.transaction] : []);
+        // Every requested row must come back, or the outcome is uncertain.
+        const { transactions: updated } = savedTransactions(response, { count: rows.length, ids: transactionIds });
         return { cleared_count: updated.length, ...money("total", total, digits), raws: updated };
       },
       verify: (result) => {

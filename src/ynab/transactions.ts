@@ -348,3 +348,37 @@ export function receiptFields(body: SaveTransactionBody): unknown {
     subtransactions: body.subtransactions ?? null,
   };
 }
+
+/**
+ * The transactions in a 2xx answer to a bulk create or update, checked for completeness. Throws
+ * (so the write is handled as an uncertain outcome, never as a success) when YNAB's answer has no
+ * transaction list, a malformed row, or fewer rows than were requested. For creates, rows that
+ * `duplicate_import_ids` names were refused by YNAB and are not missing; for updates, every
+ * requested ID must come back.
+ */
+export function savedTransactions(
+  response: unknown,
+  expect: { count: number; importIds?: ReadonlyArray<string | null | undefined>; ids?: readonly string[] },
+): { transactions: Transaction[]; duplicateImportIds: string[] } {
+  const data = (response as { data?: unknown } | null)?.data as api.SaveTransactionsResult | null | undefined;
+  if (!data || typeof data !== "object") throw new Error("YNAB returned no data in a successful response.");
+  const list = data.transactions ?? (data.transaction ? [data.transaction] : []);
+  if (!Array.isArray(list)) throw new Error("YNAB returned no transaction list in a successful response.");
+  if (list.some((t) => !t || typeof t !== "object" || typeof (t as Transaction).id !== "string")) {
+    throw new Error("YNAB returned a transaction without an ID in a successful response.");
+  }
+  const duplicates = Array.isArray(data.duplicate_import_ids) ? data.duplicate_import_ids.filter((x): x is string => typeof x === "string") : [];
+  const duplicateSet = new Set(duplicates);
+  const explained = (expect.importIds ?? []).filter((importId) => !!importId && duplicateSet.has(importId)).length;
+  if (list.length + explained < expect.count) {
+    throw new Error(
+      `YNAB's successful response accounts for ${list.length + explained} of ${expect.count} requested transactions (${list.length} returned, ${explained} reported as duplicate import IDs).`,
+    );
+  }
+  if (expect.ids) {
+    const returned = new Set(list.map((t) => t.id));
+    const missing = expect.ids.filter((id) => !returned.has(id));
+    if (missing.length > 0) throw new Error(`YNAB's successful response leaves out ${missing.length} requested transaction(s): ${missing.join(", ")}.`);
+  }
+  return { transactions: list, duplicateImportIds: duplicates };
+}

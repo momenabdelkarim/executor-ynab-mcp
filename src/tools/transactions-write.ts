@@ -41,6 +41,7 @@ import {
   recreateBody,
   resolveTransfers,
   restorable,
+  savedTransactions,
   snapshotFields,
   splitMismatches,
   validateSubtransactions,
@@ -291,10 +292,9 @@ export const createTransactions = defineMutation({
       warnings: duplicateWarnings(candidates, digits),
       receipts: uniqueReceipts,
       finish: ([response]) => {
-        const data = (response as { data: api.SaveTransactionsResult }).data;
-        const created = data.transactions ?? (data.transaction ? [data.transaction] : []);
-        if (!Array.isArray(created)) throw new Error("YNAB returned no transaction list in a successful response.");
-        return { transactions: created.map((t) => formatTransaction(t, digits)), duplicate_import_ids: data.duplicate_import_ids ?? [], raws: created };
+        // Rows neither returned nor reported as duplicate import IDs make the outcome uncertain.
+        const { transactions: created, duplicateImportIds } = savedTransactions(response, { count: bodies.length, importIds: bodies.map((b) => b.import_id) });
+        return { transactions: created.map((t) => formatTransaction(t, digits)), duplicate_import_ids: duplicateImportIds, raws: created };
       },
       verify: (result) => bulkCreateMismatches(prepared, result.raws, result.duplicate_import_ids),
       journal: (result) =>
@@ -540,9 +540,8 @@ export const updateTransactions = defineMutation({
       state: work.map((w) => snapshotFields(w.before)),
       details: { transactions: work.map((w) => ({ id: w.before.id, date: w.before.date, amount: formatMilliunits(w.before.amount, digits), payee_name: w.before.payee_name ?? null, changes: w.changed })) },
       finish: ([response]) => {
-        const data = (response as { data: api.SaveTransactionsResult }).data;
-        const updated = data.transactions ?? (data.transaction ? [data.transaction] : []);
-        if (!Array.isArray(updated)) throw new Error("YNAB returned no transaction list in a successful response.");
+        // Every requested row must come back, or the outcome is uncertain.
+        const { transactions: updated } = savedTransactions(response, { count: ids.length, ids });
         return { transactions: updated.map((t) => formatTransaction(t, digits)), raws: updated };
       },
       verify: (result) => {

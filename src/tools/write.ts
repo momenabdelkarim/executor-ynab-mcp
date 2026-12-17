@@ -32,10 +32,9 @@ import { fingerprint } from "../core/canonical.ts";
 import { PreviewError, SafetyError, UncertainOutcomeError, describeError, isUncertain } from "../core/errors.ts";
 import { writeMode } from "../core/validate.ts";
 import type { WriteServices } from "../services.ts";
-import { recordEntry, type JournalInput } from "../store/journal.ts";
+import { insertEntry, recordEntry, type JournalInput } from "../store/journal.ts";
 import { claimPreview, issuePreview } from "../store/previews.ts";
 import { reserveReceipts, settleReceipts, settleReceiptsIn, type ReceiptOutcome } from "../store/receipts.ts";
-import { undoToolFor } from "../undo/types.ts";
 import type { HttpMethod } from "../ynab/client.ts";
 
 export interface PlannedRequest {
@@ -278,6 +277,9 @@ async function handleFailure<R>(
           summary: `UNCERTAIN: ${plan.summary}`,
           undo: null,
           uncertain: true,
+          // The state the plan was built from (for a money move, both categories' balances), so the
+          // prior values are kept even though YNAB could not be read again.
+          ...(plan.state === undefined ? {} : { before: plan.state }),
           after: { completed_steps: completed, responses: responses.map(dataOf), failed_request: plan.requests[completed] ?? null },
           note: `${step} failed: ${failure}. Recovery read failed: ${describeError(recoverError)}`,
         },
@@ -339,11 +341,13 @@ async function complete<R extends object>(
   }
   if (mismatches.length > 0) warnings.push("YNAB's response differs from what was requested; check the mismatches before relying on this write.");
   const entryId = entryInput ? crypto.randomUUID() : null;
+  // What was actually stored: an undo plan too large to keep is dropped and the entry is audit-only.
+  let undoTool: string | null = null;
   try {
     s.sql.transaction((tx) => {
       if (entryInput && entryId) {
         const note = mismatches.length > 0 ? `${entryInput.note ? `${entryInput.note} ` : ""}Verification mismatches: ${mismatches.join("; ")}` : entryInput.note;
-        recordEntry(tx, s.owner, s.now(), entryId, note === undefined ? entryInput : { ...entryInput, note });
+        undoTool = insertEntry(tx, s.owner, s.now(), entryId, note === undefined ? entryInput : { ...entryInput, note }).undo_tool;
       }
       settleReceiptsIn(tx, receiptIds, "completed", entryId ?? undefined);
     });
@@ -367,7 +371,7 @@ async function complete<R extends object>(
     summary: plan.summary,
     preview_verified: mode === "execute",
     undo_entry_id: entryId,
-    undo_tool: entryInput?.undo ? undoToolFor(entryInput.undo) : null,
+    undo_tool: undoTool,
     verification: { ok: mismatches.length === 0, mismatches },
     warnings,
     rate_limit: s.ynab.rateLimit ?? null,
