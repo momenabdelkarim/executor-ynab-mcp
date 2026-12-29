@@ -206,7 +206,7 @@ async function getTransactionOrOccurrence(s: ReadServices, budgetId: string, tra
   } catch (error) {
     const composite = /_\d{4}-\d{2}-\d{2}$/.test(transactionId);
     if (!composite || !(error instanceof YnabApiError) || error.status !== 404) throw error;
-    const scheduledId = transactionId.slice(0, 36);
+    const scheduledId = transactionId.slice(0, 36).toLowerCase();
     const scheduled = await api.getScheduled(s.ynab, budgetId, scheduledId);
     return {
       transaction: null,

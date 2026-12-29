@@ -123,7 +123,7 @@ export const previewUndo = defineQuery({
 /** For recreated entities, an audit entry that can itself be undone (deleting the recreation). */
 function auditUndo(plan: UndoPlan, responses: unknown[]): UndoPlan | null {
   if (plan.type === "recreate_transaction") {
-    const created = createdTransactions(responses[0]);
+    const created = createdTransactions(responses[0]).filter((t) => t && typeof t === "object" && typeof t.id === "string");
     return created.length > 0 ? { type: "delete_transactions", rows: created.map((t) => ({ id: t.id, expected: snapshotFields(t) })) } : null;
   }
   if (plan.type === "recreate_scheduled_transaction") {

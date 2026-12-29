@@ -93,7 +93,7 @@ What the main tools do:
 | --- | --- |
 | Wrong plan | Writes require the exact plan UUID; `last-used` and `default` are refused. |
 | Misspelt arguments | Every input schema rejects unknown keys at every level and requires real JSON booleans, so `dryRun: true` or `approved: "false"` fails before the tool runs. Writes require `mode: "preview"` or `mode: "execute"` plus a `preview_token`. |
-| Wrong entity | Writes take UUIDs only, and `payee_name` is refused everywhere: give `payee_id` or `transfer_account_id`. Undo needs the entry's exact `budget_id`. |
+| Wrong entity | Writes take exact IDs only (UUIDs for every entity, plus YNAB's dated `<uuid>_YYYY-MM-DD` transaction ID on `update_transaction`, `update_transactions`, `delete_transaction` and `clear_transactions` for transactions a recurring schedule has already posted), and `payee_name` is refused everywhere: give `payee_id` or `transfer_account_id`. Dated transaction IDs are sent verbatim and written only once YNAB returns a real, non-deleted transaction with that exact ID; an upcoming occurrence (a preview of the schedule), a missing or deleted one, or one YNAB resolves to a different ID is refused before any write, with a pointer to the scheduled-transaction tools, and nothing ever falls back to editing or deleting the schedule. Undo needs the entry's exact `budget_id`. |
 | Money precision | Decimal-string parsing and BigInt shifting by the plan's `decimal_digits`, which must be reported by YNAB (0–3) or the write is refused. No rounding. Each item's exposure is the larger of its amount and the sum of its split lines' absolute amounts, so a zero-total split cannot hide large lines; it is capped at 10^(9−digits) units, and a batch at 5× that. |
 | Stale preview | The fingerprint covers the tool, account, plan, exact request bodies, the YNAB state they were computed from (balances, duplicate candidates and receipts, name collisions), every safety override (`allow_duplicate`, `allow_overspend`) and the currency precision of every plan read. The token is spent the moment it is presented, even if it then fails. |
 | Double writes | Writes are never retried. Receipts stay `uncertain` after any failure that is not a definitive refusal, including a 2xx whose body cannot be read or does not match what was sent, which blocks blind repeats. |
@@ -144,7 +144,7 @@ test/                  vitest suites and the fake YNAB + SQLite helpers
 
 - YNAB's API cannot delete accounts or categories, so `create_account`, `create_category` and `create_category_group` are journaled for audit only.
 - Split scheduled transactions are read-only here, because YNAB's API cannot write their lines. Turning a transaction into a split is recorded but cannot be undone automatically.
-- A recreated transaction (an undo of a delete) gets a new ID and loses its bank-import link.
+- A recreated transaction (an undo of a delete) gets a new ID and loses its bank-import link. A deleted transaction that a schedule had posted (dated ID `<uuid>_YYYY-MM-DD`) comes back as a plain transaction with a new UUID, not tied to the schedule.
 - `cash_flow_forecast` only projects scheduled transactions. Dates for `twiceAMonth` schedules are approximate.
 - `detect_recurring_charges` is a heuristic. Check what it finds before acting on it.
 

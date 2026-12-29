@@ -56,7 +56,10 @@ export type UndoPlan =
       rows: Array<{ id: string; expected: TransactionFields }>;
     }
   | {
-      /** Create again a transaction that was deleted. It gets a new ID and no import link. */
+      /**
+       * Create again a transaction that was deleted. It gets a new plain ID (even when the original
+       * was a dated `<uuid>_YYYY-MM-DD` ID posted by a schedule) and no import or schedule link.
+       */
       type: "recreate_transaction";
       original_id: string;
       body: SaveTransactionBody;

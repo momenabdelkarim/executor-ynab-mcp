@@ -13,6 +13,7 @@ import {
   exactId,
   flagColor,
   importId,
+  isDatedTransactionId,
   oneOf,
   optionalExactId,
   refusePayeeName,
@@ -265,9 +266,65 @@ export function splitMismatches(requested: readonly SaveSubTransactionBody[] | u
   return canonicalJson(want) === canonicalJson(have) ? [] : [`${actual.id}: split lines are ${have.length} allocation(s) that differ from the ${want.length} requested`];
 }
 
+/** Where to go instead when a dated transaction ID cannot be written. */
+const SCHEDULED_TOOLS_HINT =
+  "To change the recurring schedule or its upcoming occurrences, use the scheduled-transaction tools: list_scheduled_transactions, get_scheduled_transaction, update_scheduled_transaction or delete_scheduled_transaction. Nothing was changed.";
+
+/** The refusal for a dated transaction ID that is not a real, posted transaction with that exact ID. */
+export function datedIdRefusal(id: string, reason: string): SafetyError {
+  return new SafetyError(
+    `Transaction ${id} is a dated scheduled-transaction ID, and ${reason}. Writes accept a dated ID only for a transaction the schedule has already posted. ${SCHEDULED_TOOLS_HINT}`,
+  );
+}
+
 /**
- * Read transactions by exact ID with as few requests as possible: one plan-wide read of the last
- * `windowDays`, then individual reads for any not found. Missing IDs are an error.
+ * Check that what YNAB returned for a transaction ID is that exact transaction, before anything is
+ * written to it. A different returned ID is always refused. For a dated ID (`<uuid>_YYYY-MM-DD`),
+ * YNAB must affirmatively report `deleted === false`; deleted or ambiguous rows are refused with a
+ * pointer to the scheduled-transaction tools. Callers keep their own deleted checks for plain UUIDs.
+ */
+export function checkWritableTransaction(id: string, t: Transaction | null | undefined): Transaction {
+  const dated = isDatedTransactionId(id);
+  if (!t || typeof t !== "object" || t.id !== id) {
+    const got = t && typeof t === "object" && typeof t.id === "string" ? t.id : "nothing usable";
+    if (dated) throw datedIdRefusal(id, `YNAB resolved it to ${got === "nothing usable" ? got : `a different transaction (${got})`}`);
+    throw new SafetyError(`YNAB returned ${got === "nothing usable" ? got : `transaction ${got}`} when asked for transaction ${id}. Nothing was changed.`);
+  }
+  if (dated && t.deleted !== false) {
+    throw datedIdRefusal(
+      id,
+      t.deleted === true ? "that posted transaction is deleted" : "YNAB did not confirm that it is a live (non-deleted) transaction",
+    );
+  }
+  return t;
+}
+
+/**
+ * Read one transaction to write to it. A dated ID YNAB does not know (404: missing, or only an
+ * upcoming occurrence of a schedule), or resolves to a deleted or different transaction, is
+ * refused before any write; nothing ever falls back to the schedule.
+ */
+export async function getTransactionForWrite(client: YnabClient, budgetId: string, id: string): Promise<Transaction> {
+  let t: Transaction;
+  try {
+    t = await api.getTransaction(client, budgetId, id);
+  } catch (error) {
+    if (error instanceof YnabApiError && error.status === 404 && isDatedTransactionId(id)) throw notPostedRefusal(id);
+    throw error;
+  }
+  return checkWritableTransaction(id, t);
+}
+
+function notPostedRefusal(id: string): SafetyError {
+  return datedIdRefusal(id, "YNAB has no posted transaction with that ID (it is missing, or only an upcoming occurrence: a preview of the schedule, not a transaction)");
+}
+
+/**
+ * Read transactions by exact ID for a write, with as few requests as possible: one plan-wide read
+ * of the last `windowDays` (only rows whose ID matches exactly count), then individual reads for
+ * any not found. Missing or deleted IDs are an error; dated IDs that are not posted, or that YNAB
+ * resolves to a different transaction, are refused with a pointer to the scheduled-transaction
+ * tools.
  */
 export async function fetchByIds(client: YnabClient, budgetId: string, ids: readonly string[], now: number, windowDays = 365): Promise<Map<string, Transaction>> {
   const found = new Map<string, Transaction>();
@@ -275,27 +332,38 @@ export async function fetchByIds(client: YnabClient, budgetId: string, ids: read
     const since = addDays(todayUtc(now), -windowDays);
     const { transactions } = await api.listTransactions(client, budgetId, { kind: "plan" }, { since_date: since });
     const wanted = new Set(ids);
-    for (const t of transactions) if (wanted.has(t.id)) found.set(t.id, t);
+    for (const t of transactions) if (t && typeof t === "object" && wanted.has(t.id)) found.set(t.id, checkWritableTransaction(t.id, t));
   }
   for (const id of ids) {
     if (found.has(id)) continue;
     try {
-      found.set(id, await api.getTransaction(client, budgetId, id));
+      found.set(id, checkWritableTransaction(id, await api.getTransaction(client, budgetId, id)));
     } catch (error) {
-      if (error instanceof YnabApiError && error.status === 404) throw new InputError(`No transaction ${id} in this plan.`);
+      if (error instanceof YnabApiError && error.status === 404) {
+        if (isDatedTransactionId(id)) throw notPostedRefusal(id);
+        throw new InputError(`No transaction ${id} in this plan.`);
+      }
       throw error;
     }
   }
   for (const id of ids) {
-    if (found.get(id)?.deleted) throw new InputError(`Transaction ${id} is deleted.`);
+    const t = found.get(id);
+    if (t?.deleted) throw isDatedTransactionId(id) ? datedIdRefusal(id, "that posted transaction is deleted") : new InputError(`Transaction ${id} is deleted.`);
   }
   return found;
 }
 
+export type UndoReadResult =
+  | { status: "found"; transaction: Transaction }
+  | { status: "missing" }
+  | { status: "unexpected"; got: string };
+
 /**
  * Current state of transactions for an undo, in as few requests as possible: one plan-wide read
  * from the earliest known date, then single reads only for IDs that read did not return (deleted
- * or older ones). A transaction YNAB no longer has maps to null.
+ * or older ones). Genuine 404s map to `missing`; HTTP 200 answers that return a different ID or an
+ * unusable payload map to `unexpected`, so callers never confuse them with confirmed deletion.
+ * Dated IDs (`<uuid>_YYYY-MM-DD`) are read verbatim like any other.
  */
 export async function readForUndo(
   client: YnabClient,
@@ -303,15 +371,15 @@ export async function readForUndo(
   ids: readonly string[],
   knownDates: ReadonlyArray<string | undefined>,
   now: number,
-): Promise<Map<string, Transaction | null>> {
-  const found = new Map<string, Transaction | null>();
+): Promise<Map<string, UndoReadResult>> {
+  const found = new Map<string, UndoReadResult>();
   if (ids.length > 1) {
     const dates = knownDates.filter((d): d is string => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
     const since = dates.length === ids.length ? (dates[0] as string) : addDays(todayUtc(now), -365);
     try {
       const { transactions } = await api.listTransactions(client, budgetId, { kind: "plan" }, { since_date: since });
       const wanted = new Set(ids);
-      for (const t of transactions) if (wanted.has(t.id)) found.set(t.id, t);
+      for (const t of transactions) if (t && typeof t === "object" && wanted.has(t.id)) found.set(t.id, { status: "found", transaction: t });
     } catch (error) {
       // Too large to read in one response: fall back to single reads within the request budget.
       if (!(error instanceof SafetyError)) throw error;
@@ -320,9 +388,15 @@ export async function readForUndo(
   for (const id of ids) {
     if (found.has(id)) continue;
     try {
-      found.set(id, await api.getTransaction(client, budgetId, id));
+      const t = await api.getTransaction(client, budgetId, id);
+      if (t && typeof t === "object" && t.id === id) {
+        found.set(id, { status: "found", transaction: t });
+      } else {
+        const got = t && typeof t === "object" && typeof t.id === "string" ? `transaction ${t.id}` : "an unusable response";
+        found.set(id, { status: "unexpected", got });
+      }
     } catch (error) {
-      if (error instanceof YnabApiError && error.status === 404) found.set(id, null);
+      if (error instanceof YnabApiError && error.status === 404) found.set(id, { status: "missing" });
       else throw error;
     }
   }
@@ -376,9 +450,19 @@ export function savedTransactions(
     );
   }
   if (expect.ids) {
-    const returned = new Set(list.map((t) => t.id));
+    const expected = new Set(expect.ids);
+    const returned = new Set<string>();
+    const dupes: string[] = [];
+    const extra: string[] = [];
+    for (const t of list) {
+      if (!expected.has(t.id)) extra.push(t.id);
+      else if (returned.has(t.id)) dupes.push(t.id);
+      else returned.add(t.id);
+    }
     const missing = expect.ids.filter((id) => !returned.has(id));
     if (missing.length > 0) throw new Error(`YNAB's successful response leaves out ${missing.length} requested transaction(s): ${missing.join(", ")}.`);
+    if (extra.length > 0) throw new Error(`YNAB's successful response includes ${extra.length} unrequested transaction(s): ${extra.join(", ")}.`);
+    if (dupes.length > 0) throw new Error(`YNAB's successful response repeats ${dupes.length} transaction(s): ${dupes.join(", ")}.`);
   }
   return { transactions: list, duplicateImportIds: duplicates };
 }

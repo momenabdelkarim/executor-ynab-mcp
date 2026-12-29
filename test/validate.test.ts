@@ -4,6 +4,7 @@ import {
   exactId,
   exactIdList,
   flagColor,
+  isDatedTransactionId,
   importId,
   refusePayeeName,
   strictBoolean,
@@ -15,6 +16,8 @@ import {
   transactionDate,
   writeBudgetId,
   writeMonth,
+  writeTransactionId,
+  writeTransactionIdList,
 } from "../src/core/validate.ts";
 import { START } from "./helpers/harness.ts";
 import { uid } from "./helpers/fake-ynab.ts";
@@ -52,9 +55,54 @@ describe("exact IDs", () => {
     expect(exactIdList("transaction", [uid(1), uid(2)], "ids")).toHaveLength(2);
   });
 
-  it("accepts scheduled occurrence IDs only for reads", () => {
-    expect(readTransactionId(`${ID}_2026-12-24`)).toBe(`${ID}_2026-12-24`);
-    expect(() => exactId("transaction", `${ID}_2026-12-24`)).toThrow(InputError);
+});
+
+describe("transaction IDs (plain or dated)", () => {
+  const DATED = `${ID}_2026-12-24`;
+
+  it("writes accept plain UUIDs (lowercased) and dated IDs with a real date (preserved verbatim)", () => {
+    const MIXED_DATED = `${uid(0xabcdef).toUpperCase()}_2026-12-24`;
+    expect(writeTransactionId(ID)).toBe(ID);
+    expect(writeTransactionId(ID.toUpperCase())).toBe(ID);
+    expect(writeTransactionId(DATED)).toBe(DATED);
+    expect(writeTransactionId(MIXED_DATED)).toBe(MIXED_DATED);
+    expect(readTransactionId(MIXED_DATED)).toBe(MIXED_DATED);
+    expect(writeTransactionId(`${ID}_2024-02-29`)).toBe(`${ID}_2024-02-29`);
+  });
+
+  it("refuses impossible calendar dates for reads and writes", () => {
+    for (const bad of [`${ID}_2026-02-30`, `${ID}_2026-13-01`, `${ID}_2026-00-10`, `${ID}_2025-02-29`, `${ID}_2026-12-32`]) {
+      expect(isDatedTransactionId(bad)).toBe(false);
+      expect(() => writeTransactionId(bad)).toThrow(/real date/);
+      expect(() => readTransactionId(bad)).toThrow(/real date/);
+    }
+    expect(readTransactionId(DATED)).toBe(DATED);
+  });
+
+  it("refuses names and malformed IDs", () => {
+    for (const bad of ["Groceries", `${ID}_`, `${ID}_20261224`, `${ID}-2026-12-24`, `${ID}_2026-12-24 `, `x${ID}_2026-12-24`, `${ID}_2026-12-24_2026-12-25`, 42, null, undefined]) {
+      expect(() => writeTransactionId(bad)).toThrow(InputError);
+    }
+    expect(() => writeTransactionId("Paycheck")).toThrow(/Names are not accepted/);
+  });
+
+  it("lists: non-empty, bounded, no duplicates even when they differ only in case", () => {
+    expect(writeTransactionIdList([ID, DATED], "ids")).toEqual([ID, DATED]);
+    expect(() => writeTransactionIdList([], "ids")).toThrow(InputError);
+    expect(() => writeTransactionIdList([DATED, DATED.toUpperCase()], "ids")).toThrow(/duplicate/);
+    expect(() => writeTransactionIdList([ID, ID.toUpperCase()], "ids")).toThrow(/duplicate/);
+    expect(() => writeTransactionIdList(Array.from({ length: 26 }, (_, i) => `${uid(i + 1)}_2026-12-01`), "ids")).toThrow(SafetyError);
+    expect(() => writeTransactionIdList([ID, `${ID}_2026-02-30`], "ids")).toThrow(/ids\[1\]/);
+  });
+
+  it("every other entity kind stays a strict UUID", () => {
+    const kinds = ["account", "category", "category_group", "payee", "payee_location", "scheduled_transaction", "transfer account", "transaction"] as const;
+    for (const kind of kinds) {
+      expect(() => exactId(kind, DATED)).toThrow(InputError);
+      expect(() => exactIdList(kind, [DATED], "ids")).toThrow(InputError);
+    }
+    expect(() => writeBudgetId(DATED)).toThrow(InputError);
+    expect(() => readBudgetId(DATED)).toThrow(InputError);
   });
 });
 

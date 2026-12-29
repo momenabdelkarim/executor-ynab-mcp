@@ -12,13 +12,13 @@
  */
 import { canonicalJson, fingerprint } from "../core/canonical.ts";
 import { YnabApiError } from "../core/errors.ts";
-import { addDays, todayUtc } from "../core/validate.ts";
+import { addDays, isDatedTransactionId, isUuid, todayUtc } from "../core/validate.ts";
 import type { Services } from "../services.ts";
 import type { JournalEntry } from "../store/journal.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
 import { scheduledMismatches } from "../ynab/scheduled.ts";
-import { fieldMismatches, readForUndo } from "../ynab/transactions.ts";
+import { fieldMismatches, readForUndo, splitMismatches } from "../ynab/transactions.ts";
 import type { Category, CategoryGroup, Payee, ScheduledTransaction, Transaction } from "../ynab/types.ts";
 import type { PlannedRequest } from "../tools/write.ts";
 import { undoToolFor, type UndoPlan, type UndoTool } from "./types.ts";
@@ -120,9 +120,14 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       const current = await readForUndo(s.ynab, budgetId, ids, plan.rows.map((row) => row.expected.date ?? row.restore.date), s.now());
       const patch: Array<Record<string, unknown>> = [];
       for (const row of plan.rows) {
-        const now = current.get(row.id) ?? null;
-        state.push(now);
-        if (!now || now.deleted) {
+        const result = current.get(row.id) ?? { status: "missing" as const };
+        state.push(result.status === "found" ? result.transaction : result);
+        if (result.status === "unexpected") {
+          conflicts.push(`YNAB answered for transaction ${row.id} with ${result.got}, so its current state cannot be confirmed.`);
+          continue;
+        }
+        const now = result.status === "found" ? result.transaction : null;
+        if (!now || now.deleted !== false) {
           conflicts.push(`Transaction ${row.id} no longer exists.`);
           continue;
         }
@@ -130,7 +135,15 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
         patch.push({ id: row.id, ...row.restore });
       }
       add({ method: "PATCH", path: ynabPath`/plans/${budgetId}/transactions`, body: { transactions: patch } }, ids, (response) => {
-        const returned = new Map(createdTransactions(response).map((t) => [t.id, t] as const));
+        const list = createdTransactions(response);
+        const expectedSet = new Set(ids);
+        const returned = new Map<string, Transaction>();
+        for (const t of list) {
+          if (!t || typeof t !== "object" || typeof t.id !== "string") return NOT_CONFIRMED("the restored transactions");
+          if (!expectedSet.has(t.id)) return [`YNAB's response includes unexpected transaction ${t.id}`];
+          if (returned.has(t.id)) return [`YNAB's response repeats transaction ${t.id}`];
+          returned.set(t.id, t);
+        }
         return plan.rows.flatMap((row) => {
           const actual = returned.get(row.id);
           return actual ? fieldMismatches(row.restore, actual) : NOT_CONFIRMED(`that transaction ${row.id} was restored`);
@@ -143,10 +156,19 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
       const ids = plan.rows.map((row) => row.id);
       const current = await readForUndo(s.ynab, budgetId, ids, plan.rows.map((row) => row.expected.date), s.now());
       for (const row of plan.rows) {
-        const now = current.get(row.id) ?? null;
-        state.push(now);
-        if (!now || now.deleted) {
+        const result = current.get(row.id) ?? { status: "missing" as const };
+        state.push(result.status === "found" ? result.transaction : result);
+        if (result.status === "unexpected") {
+          conflicts.push(`YNAB answered for transaction ${row.id} with ${result.got}, so its current state cannot be confirmed.`);
+          continue;
+        }
+        const now = result.status === "found" ? result.transaction : null;
+        if (!now || now.deleted === true) {
           warnings.push(`Transaction ${row.id} is already deleted; skipped.`);
+          continue;
+        }
+        if (now.deleted !== false) {
+          conflicts.push(`YNAB did not confirm whether transaction ${row.id} is live or deleted.`);
           continue;
         }
         conflicts.push(...fieldMismatches(row.expected, now).map((m) => `${m} (edited since it was created)`));
@@ -156,20 +178,51 @@ export async function proposeUndo(s: Services, entry: JournalEntry): Promise<Und
         });
       }
       description = `Delete ${requests.length} transaction(s) that entry ${entry.id} created.`;
-      if (requests.length === 0) conflicts.push("Every transaction this entry created is already deleted.");
+      if (requests.length === 0 && conflicts.length === 0) conflicts.push("Every transaction this entry created is already deleted.");
       break;
     }
     case "recreate_transaction": {
-      const current = await getOrNull(() => api.getTransaction(s.ynab, budgetId, plan.original_id));
-      state.push(current);
-      if (current && !current.deleted) conflicts.push(`Transaction ${plan.original_id} still exists; there is nothing to recreate.`);
+      let current: Transaction | null = null;
+      let notFound = false;
+      try {
+        current = await api.getTransaction(s.ynab, budgetId, plan.original_id);
+      } catch (error) {
+        if (error instanceof YnabApiError && error.status === 404) notFound = true;
+        else throw error;
+      }
+      state.push(notFound ? null : (current ?? { unexpected: true }));
+      if (!notFound) {
+        if (!current || typeof current !== "object" || current.id !== plan.original_id) {
+          const got = current && typeof current === "object" && typeof current.id === "string" ? `a different transaction (${current.id})` : "an unusable response";
+          conflicts.push(`YNAB answered for transaction ${plan.original_id} with ${got}, so it cannot be confirmed deleted; nothing will be recreated.`);
+        } else if (current.deleted !== true) {
+          conflicts.push(
+            current.deleted === false
+              ? `Transaction ${plan.original_id} still exists; there is nothing to recreate.`
+              : `YNAB did not confirm that transaction ${plan.original_id} is deleted; nothing will be recreated.`,
+          );
+        }
+      }
       add({ method: "POST", path: ynabPath`/plans/${budgetId}/transactions`, body: { transaction: plan.body } }, [plan.original_id], (response) => {
         const created = createdTransactions(response);
         if (created.length !== 1) return NOT_CONFIRMED("that the transaction was recreated");
+        const txn = created[0] as Transaction;
+        if (!txn || typeof txn !== "object" || !isUuid(txn.id)) {
+          return NOT_CONFIRMED("that the recreated transaction received a new plain UUID");
+        }
+        if (txn.id.toLowerCase() === plan.original_id.toLowerCase()) {
+          return [`YNAB returned the original transaction ID ${txn.id} instead of a newly created transaction`];
+        }
+        if (txn.deleted !== false) {
+          return NOT_CONFIRMED(`that recreated transaction ${txn.id} is live (non-deleted)`);
+        }
         const want = { account_id: plan.body.account_id, date: plan.body.date, amount: plan.body.amount };
-        return fieldMismatches(want, created[0] as Transaction);
+        return [...fieldMismatches(want, txn), ...splitMismatches(plan.body.subtransactions, txn)];
       });
       warnings.push("The recreated transaction gets a new ID and no bank-import link; a later import of the same bank item may need matching by hand.");
+      if (isDatedTransactionId(plan.original_id)) {
+        warnings.push(`${plan.original_id} was posted by a scheduled transaction; the recreated one is a plain transaction with a new ID, not tied to that schedule.`);
+      }
       description = `Recreate deleted transaction ${plan.original_id} (${plan.body.date}).`;
       break;
     }

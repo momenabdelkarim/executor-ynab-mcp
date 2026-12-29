@@ -7,7 +7,7 @@
 import { LIMITS } from "../config.ts";
 import { InputError, SafetyError } from "../core/errors.ts";
 import { formatMilliunits, sumMilliunits, toMilliunits } from "../core/money.ts";
-import { boundedInt, daysBetween, exactId, exactIdList, isoDate, readBudgetId, todayUtc, writeBudgetId } from "../core/validate.ts";
+import { boundedInt, daysBetween, exactId, isoDate, readBudgetId, todayUtc, writeBudgetId, writeTransactionIdList } from "../core/validate.ts";
 import type { ReadServices } from "../services.ts";
 import * as api from "../ynab/api.ts";
 import { ynabPath } from "../ynab/client.ts";
@@ -201,18 +201,18 @@ export const getReconciliationDiscrepancy = defineQuery({
 export const clearTransactions = defineMutation({
   name: "clear_transactions",
   title: "Clear transactions (batch)",
-  description: `Mark up to ${LIMITS.maxBatchSize} uncleared transactions in one account as cleared, by exact ID, after checking them against a statement. Refuses IDs from another account or that are not uncleared. With expected_total, refuses unless the selected amounts add up to it exactly. Journaled for undo_operation. Preview first (mode: "preview"), then execute with the preview_token.`,
+  description: `Mark up to ${LIMITS.maxBatchSize} uncleared transactions in one account as cleared, by exact ID, after checking them against a statement. IDs are UUIDs, or dated <uuid>_YYYY-MM-DD IDs of transactions a schedule has posted (sent verbatim); an upcoming scheduled occurrence is refused (see the scheduled-transaction tools). Refuses IDs from another account or that are not uncleared. With expected_total, refuses unless the selected amounts add up to it exactly. Journaled for undo_operation. Preview first (mode: "preview"), then execute with the preview_token.`,
   input: writeInput({
     budget_id: budgetIdWrite(),
     account_id: id("Exact account UUID the transactions belong to."),
-    transaction_ids: ids("Exact transaction UUIDs to mark cleared."),
+    transaction_ids: ids("Exact transaction IDs to mark cleared: UUIDs, or dated <uuid>_YYYY-MM-DD IDs of transactions a schedule has already posted."),
     expected_total: amount("Optional check: the selected transactions must sum to exactly this.").optional(),
   }),
   idempotent: true,
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
     const accountId = exactId("account", input.account_id);
-    const transactionIds = exactIdList("transaction", input.transaction_ids, "transaction_ids");
+    const transactionIds = writeTransactionIdList(input.transaction_ids, "transaction_ids");
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
     const before = await fetchByIds(s.ynab, budgetId, transactionIds, s.now());
@@ -248,17 +248,24 @@ export const clearTransactions = defineMutation({
           return after ? fieldMismatches({ cleared: "cleared" }, after) : [`${t.id}: missing from YNAB's response`];
         });
       },
-      journal: (result) => ({
-        budget_id: budgetId,
-        tool: "clear_transactions",
-        summary: `Cleared ${result.raws.length} transactions totalling ${describeAmount(total, digits, currency.iso_code)}.`,
-        undo: {
-          type: "restore_transactions",
-          rows: result.raws.map((t) => ({ id: t.id, restore: { cleared: "uncleared" }, expected: { cleared: t.cleared, ...guardFields(t) } })),
-        },
-        before: rows.map((t) => ({ id: t.id, ...snapshotFields(t) })),
-        after: result.raws.map((t) => ({ id: t.id, ...snapshotFields(t) })),
-      }),
+      journal: (result) => {
+        const byId = new Map(result.raws.map((t) => [t.id, t] as const));
+        const undoRows = rows.flatMap((t) => {
+          const after = byId.get(t.id);
+          return after ? [{ id: t.id, restore: { cleared: "uncleared" as const }, expected: { cleared: after.cleared, ...guardFields(after) } }] : [];
+        });
+        return {
+          budget_id: budgetId,
+          tool: "clear_transactions",
+          summary: `Cleared ${undoRows.length} transactions totalling ${describeAmount(total, digits, currency.iso_code)}.`,
+          undo: undoRows.length > 0 ? { type: "restore_transactions", rows: undoRows } : null,
+          before: rows.map((t) => ({ id: t.id, ...snapshotFields(t) })),
+          after: rows.flatMap((t) => {
+            const after = byId.get(t.id);
+            return after ? [{ id: after.id, ...snapshotFields(after) }] : [];
+          }),
+        };
+      },
     }).then(stripRaw);
   },
 });

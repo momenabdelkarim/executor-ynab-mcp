@@ -6,7 +6,8 @@ description: >-
   unexpected or potentially fraudulent charges and to reconcile charges against receipts (such
   as food-delivery receipts or merchant order emails). Use this skill whenever the user asks
   about net worth, balances, spending, a charge they do not recognize, subscriptions, bills, or
-  budgets, even if they never mention YNAB. Covers finding exact UUIDs before any write, the
+  budgets, even if they never mention YNAB. Covers finding exact IDs before any write (UUIDs, plus
+  dated `<uuid>_YYYY-MM-DD` IDs for already-posted scheduled transactions), the
   preview-then-execute write flow, import_id rules, approval for deletes, and the undo journal.
 ---
 
@@ -29,7 +30,7 @@ YNAB allows 200 requests per hour: prefer one filtered list call over many singl
 
 ## Rules for writes
 
-1. **Exact UUIDs only.** Start with `budgets.list_budgets` and use the exact plan UUID; writes refuse `"last-used"` and `"default"`. Get account, category and payee IDs from the list and search tools. Never fuzzy-match a name: if a name matches more than one entity, ask the user. Writes take `payee_id` or `transfer_account_id`, never a payee name; for a new payee call `payees.create_payee` first.
+1. **Exact IDs only.** Start with `budgets.list_budgets` and use the exact plan UUID; writes refuse `"last-used"` and `"default"`. Every entity ID is a UUID—except transaction IDs on `update_transaction`, `update_transactions`, `delete_transaction` and `clear_transactions`, which also accept YNAB's dated `<uuid>_YYYY-MM-DD` ID of a transaction a recurring schedule has already posted, sent verbatim (never strip the date). An upcoming occurrence with the same form is not a transaction and is refused; change the schedule with the `scheduled.*` tools instead. Get account, category and payee IDs from the list and search tools. Never fuzzy-match a name: if a name matches more than one entity, ask the user. Writes take `payee_id` or `transfer_account_id`, never a payee name; for a new payee call `payees.create_payee` first.
 2. **Preview, then execute (routine writes).** Creates and updates take `mode`: call the write with `mode: "preview"`, show the user the summary, then call it again with the same arguments, `mode: "execute"` and the returned `preview_token`. The token is single-use, expires in 10 minutes, and the write is refused if YNAB changed in between. Deletes and undos do not use `mode` or `preview_token` (see rule 5 and the undo journal).
 3. **`import_id`**: at most 36 characters (letters, digits, `:` `-` `_` `.`). Leave it out of manual entries so YNAB can match them to the later bank import; setting one marks the transaction as imported.
 4. **No blind retries.** Writes are sent once. After an uncertain outcome or a rate limit, check current state (`transactions.list_transactions`, `undo.list_undo_history`) before doing anything else. An identical create within 15 minutes is refused unless `allow_duplicate: true`.
@@ -42,4 +43,4 @@ Every write is journaled in the app's private Executor SQLite database (the newe
 - `undo.list_undo_history` lists writes, newest first, and which undo tool applies; `undo.get_undo_entry` shows one entry.
 - `undo.preview_undo` with the `entry_id` (from `undo.list_undo_history`, or a write's `undo_entry_id`) shows exactly what the undo would send, lists any conflicts, and returns an `expected_fingerprint`.
 - Then `undo.undo_operation` (restores values or recreates deleted items) or `undo.undo_create_by_delete` (deletes what a create made; confirm with the user first, as in rule 5), passing the same `entry_id`, the entry's exact `budget_id` and the `expected_fingerprint`. Undo has its own flow: no `mode` or `preview_token`.
-- An undo is refused if the data changed since the original write, including split lines, bank-import matches and transfer links. A recreated transaction gets a new ID and loses its bank-import link.
+- An undo is refused if the data changed since the original write, including split lines, bank-import matches and transfer links. A recreated transaction gets a new ID and loses its bank-import link; one a schedule had posted (dated ID) comes back as a plain transaction with a new UUID, not tied to the schedule.

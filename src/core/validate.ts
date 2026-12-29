@@ -1,13 +1,15 @@
 /**
  * Input validation shared by every tool. Writes only ever take exact YNAB IDs: there is no name
- * lookup, fuzzy or otherwise, on any write path. Plan aliases ("last-used", "default") point at
+ * lookup, fuzzy or otherwise, on any write path. Entity IDs are UUIDs; only transaction IDs may
+ * also take YNAB's dated form `<uuid>_YYYY-MM-DD` (a transaction posted by a recurring schedule). Plan aliases ("last-used", "default") point at
  * whichever plan was used last and are refused on every write.
  */
 import { LIMITS } from "../config.ts";
 import { InputError, SafetyError } from "./errors.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const COMPOSITE_TRANSACTION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_\d{4}-\d{2}-\d{2}$/i;
+/** A dated transaction ID, `<uuid>_YYYY-MM-DD`: a scheduled transaction's occurrence on that date. */
+const DATED_TRANSACTION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_(\d{4}-\d{2}-\d{2})$/i;
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 export const PLAN_ALIASES = ["last-used", "default"] as const;
 
@@ -21,7 +23,7 @@ export type EntityKind =
   | "scheduled_transaction"
   | "transfer account";
 
-function isUuid(value: unknown): value is string {
+export function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID.test(value);
 }
 
@@ -63,11 +65,47 @@ export function optionalExactId(kind: EntityKind, value: unknown, field?: string
   return exactId(kind, value, field);
 }
 
-/** A transaction ID for a read, which may be a scheduled occurrence such as `<uuid>_2026-01-31`. */
-export function readTransactionId(value: unknown): string {
+/**
+ * Whether a value is a dated transaction ID, `<uuid>_YYYY-MM-DD` with a real calendar date. YNAB
+ * gives this form both to a transaction a recurring schedule has already posted (a real
+ * transaction) and to an upcoming occurrence (only a preview of the schedule, not a transaction).
+ */
+export function isDatedTransactionId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = DATED_TRANSACTION_ID.exec(value);
+  return match !== null && isIsoDate(match[1] as string);
+}
+
+/** A transaction ID for a read: a UUID (lowercased), or a dated ID such as `<uuid>_2026-01-31` kept verbatim (posted or upcoming). */
+export function readTransactionId(value: unknown, field = "transaction_id"): string {
   if (isUuid(value)) return value.toLowerCase();
-  if (typeof value === "string" && COMPOSITE_TRANSACTION_ID.test(value)) return value.toLowerCase();
-  throw new InputError("transaction_id must be an exact transaction UUID.");
+  if (isDatedTransactionId(value)) return value;
+  throw new InputError(`${field} must be an exact transaction ID: a UUID, or a dated ID <uuid>_YYYY-MM-DD with a real date.`);
+}
+
+/**
+ * A transaction ID for a write: a UUID (lowercased), or the dated ID (`<uuid>_YYYY-MM-DD`) of a
+ * transaction a recurring schedule has posted. A dated ID is passed to YNAB verbatim (exact
+ * characters and date suffix kept, never stripped or altered). It is only ever written after YNAB
+ * returns it as a real, non-deleted transaction with that exact ID (see `checkWritableTransaction`);
+ * an upcoming occurrence is refused, never redirected to its schedule. Every other entity kind
+ * stays a strict UUID (`exactId`).
+ */
+export function writeTransactionId(value: unknown, field = "transaction_id"): string {
+  if (isUuid(value)) return value.toLowerCase();
+  if (isDatedTransactionId(value)) return value;
+  throw new InputError(
+    `${field} must be an exact transaction ID: a UUID, or a posted scheduled transaction's dated ID <uuid>_YYYY-MM-DD with a real date. Names are not accepted here; look the ID up with list_transactions or search_transactions first.`,
+  );
+}
+
+/** A list of transaction IDs for a write: at least one, at most `max`, no duplicates (case-insensitive). */
+export function writeTransactionIdList(values: readonly unknown[], field: string, max: number = LIMITS.maxBatchSize): string[] {
+  if (!Array.isArray(values) || values.length === 0) throw new InputError(`${field} must list at least one transaction ID.`);
+  if (values.length > max) throw new SafetyError(`${field} lists ${values.length} IDs; the limit per call is ${max}.`);
+  const ids = values.map((value, index) => writeTransactionId(value, `${field}[${index}]`));
+  if (new Set(ids.map((id) => id.toLowerCase())).size !== ids.length) throw new InputError(`${field} contains duplicate IDs.`);
+  return ids;
 }
 
 /** A list of exact IDs: at least one, at most `max`, no duplicates. */

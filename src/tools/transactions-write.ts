@@ -5,6 +5,12 @@
  * a later bank import) and is validated to YNAB's 36-character limit when given. Creates without
  * an import_id are protected against accidental repeats by duplicate receipts. Only
  * delete_transaction needs approval.
+ *
+ * Transaction IDs (only those) may be a plain UUID or YNAB's dated form `<uuid>_YYYY-MM-DD`, which a
+ * recurring schedule gives the transactions it posts. A dated ID is sent verbatim, and only after
+ * YNAB returns it as a real, non-deleted transaction with that exact ID; an upcoming occurrence
+ * (only a preview of the schedule) is refused with a pointer to the scheduled-transaction tools,
+ * and nothing here ever edits or deletes a schedule.
  */
 import { LIMITS } from "../config.ts";
 import { InputError, SafetyError } from "../core/errors.ts";
@@ -16,12 +22,14 @@ import {
   boundedText,
   exactId,
   flagColor,
+  isDatedTransactionId,
   oneOf,
   optionalExactId,
   refusePayeeName,
   strictBoolean,
   transactionDate,
   writeBudgetId,
+  writeTransactionId,
 } from "../core/validate.ts";
 import type { WriteServices } from "../services.ts";
 import { receiptKey, recentReceiptStatus } from "../store/receipts.ts";
@@ -35,6 +43,7 @@ import {
   checkAccounts,
   fetchByIds,
   fieldMismatches,
+  getTransactionForWrite,
   guardFields,
   prepareNewTransaction,
   receiptFields,
@@ -88,6 +97,9 @@ const newTransactionFields = {
 };
 
 const NEW_TRANSACTION_KEYS = Object.keys(newTransactionFields);
+
+const TRANSACTION_ID_HELP =
+  "Exact transaction ID: a UUID, or the dated ID <uuid>_YYYY-MM-DD of a transaction a recurring schedule has already posted (sent verbatim). An upcoming scheduled occurrence is refused; use the scheduled-transaction tools for those.";
 
 const allowDuplicate = boolean({
   description: "Create even if an identical transaction was created in the last 15 minutes (only after checking it is really a separate transaction). Part of the preview: pass the same value to preview and execute.",
@@ -409,22 +421,22 @@ export const updateTransaction = defineMutation({
   name: "update_transaction",
   title: "Update transaction",
   description:
-    "Change fields of one transaction by exact ID (account, date, amount, payee_id or transfer_account_id, category, memo, cleared, approved, flag), or turn a non-split transaction into a split with subtransactions. Changes YNAB ignores on existing splits are refused. Previous values are journaled for undo_operation. Call with mode \"preview\", then mode \"execute\" with the preview_token.",
+    "Change fields of one transaction by exact ID (account, date, amount, payee_id or transfer_account_id, category, memo, cleared, approved, flag), or turn a non-split transaction into a split with subtransactions. The ID may be a UUID or the dated ID (<uuid>_YYYY-MM-DD) of a transaction a schedule has posted; an upcoming scheduled occurrence is refused (use update_scheduled_transaction). Changes YNAB ignores on existing splits are refused. Previous values are journaled for undo_operation. Call with mode \"preview\", then mode \"execute\" with the preview_token.",
   input: writeInput({
     budget_id: budgetIdWrite(),
-    transaction_id: id("Exact transaction UUID."),
+    transaction_id: id(TRANSACTION_ID_HELP),
     ...updateFieldSchemas,
     subtransactions: subtransactionItems.optional(),
   }),
   idempotent: true,
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
-    const transactionId = exactId("transaction", input.transaction_id);
+    const transactionId = writeTransactionId(input.transaction_id);
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
     const hasSplit = input.subtransactions !== undefined;
     const { body, transferAccountId, changed } = prepareUpdate(input, digits, s.now(), "transaction", hasSplit);
-    const before = await api.getTransaction(s.ynab, budgetId, transactionId);
+    const before = await getTransactionForWrite(s.ynab, budgetId, transactionId);
     if (before.deleted) throw new SafetyError(`Transaction ${transactionId} is deleted.`);
     if (hasSplit) {
       if (body.category_id) throw new InputError("A split has no category of its own; put category_id on each split line.");
@@ -448,7 +460,8 @@ export const updateTransaction = defineMutation({
       state: snapshotFields(before),
       details: { before: formatTransaction(before, digits) },
       finish: ([response]) => {
-        const txn = transactionFromResponse(response);
+        const { transactions } = savedTransactions(response, { count: 1, ids: [transactionId] });
+        const txn = transactions[0] as Transaction;
         return { transaction: formatTransaction(txn, digits), raw: txn };
       },
       verify: (result) => [...fieldMismatches(requestedFields(body, transferAccountId), result.raw), ...splitMismatches(body.subtransactions, result.raw)],
@@ -477,15 +490,15 @@ const sharedChangeFields = {
 
 type BulkItem = UpdateFields & { transaction_id: string };
 
-const bulkUpdateItem = object({ transaction_id: id("Exact transaction UUID."), ...updateFieldSchemas });
+const bulkUpdateItem = object({ transaction_id: id(TRANSACTION_ID_HELP), ...updateFieldSchemas });
 
 export const updateTransactions = defineMutation({
   name: "update_transactions",
   title: "Update transactions (bulk)",
-  description: `Update up to ${LIMITS.maxBatchSize} transactions by exact ID in one request. Either give transaction_ids plus one set of changes for all (batch approve, clear, categorize, flag, memo, payee_id, date), or items with per-transaction changes. Previous and new values are journaled for undo_operation. Call with mode "preview", then mode "execute" with the preview_token.`,
+  description: `Update up to ${LIMITS.maxBatchSize} transactions by exact ID in one request (UUIDs, or dated <uuid>_YYYY-MM-DD IDs of transactions a schedule has posted; upcoming scheduled occurrences are refused). Either give transaction_ids plus one set of changes for all (batch approve, clear, categorize, flag, memo, payee_id, date), or items with per-transaction changes. Previous and new values are journaled for undo_operation. Call with mode "preview", then mode "execute" with the preview_token.`,
   input: writeInput({
     budget_id: budgetIdWrite(),
-    transaction_ids: array(string({ minLength: 1 }), { minItems: 1, maxItems: LIMITS.maxBatchSize, description: "Exact transaction UUIDs to apply `changes` to." }).optional(),
+    transaction_ids: array(string({ minLength: 1 }), { minItems: 1, maxItems: LIMITS.maxBatchSize, description: "Exact transaction IDs to apply `changes` to: UUIDs, or dated <uuid>_YYYY-MM-DD IDs of posted scheduled transactions." }).optional(),
     changes: object(sharedChangeFields).optional(),
     items: array(bulkUpdateItem, {
       minItems: 1,
@@ -513,8 +526,8 @@ export const updateTransactions = defineMutation({
     }
     if (items.length === 0) throw new InputError("Nothing to update.");
     if (items.length > LIMITS.maxBatchSize) throw new SafetyError(`At most ${LIMITS.maxBatchSize} transactions per call.`);
-    const ids = items.map((item, index) => exactId("transaction", item.transaction_id, `items[${index}].transaction_id`));
-    if (new Set(ids).size !== ids.length) throw new InputError("A transaction appears twice in the batch.");
+    const ids = items.map((item, index) => writeTransactionId(item.transaction_id, byIds ? `transaction_ids[${index}]` : `items[${index}].transaction_id`));
+    if (new Set(ids.map((id) => id.toLowerCase())).size !== ids.length) throw new InputError("A transaction appears twice in the batch.");
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
     const prepared = items.map((item, index) => {
@@ -570,19 +583,29 @@ export const updateTransactions = defineMutation({
   },
 });
 
+/** What an undo of a delete cannot bring back, for the journal entry. */
+function deleteNote(transactionId: string, before: Transaction): string | undefined {
+  const notes: string[] = [];
+  if (isDatedTransactionId(transactionId)) {
+    notes.push(`Recreating gives a new plain transaction ID, not ${transactionId}, and the recreated transaction is not tied to the scheduled transaction that posted it.`);
+  }
+  if (before.import_id || before.matched_transaction_id) notes.push("Recreating gives a new ID without the original bank-import link.");
+  return notes.length > 0 ? notes.join(" ") : undefined;
+}
+
 export const deleteTransaction = defineMutation({
   name: "delete_transaction",
   title: "Delete transaction (needs approval)",
   description:
-    "Delete one transaction by exact ID. Always asks a person to approve. Show the transaction (get_transaction) to the user first. The full transaction is journaled, so undo_operation can recreate it (with a new ID and without its bank-import link).",
-  input: object({ budget_id: budgetIdWrite(), transaction_id: id("Exact transaction UUID.") }),
+    "Delete one transaction by exact ID: a UUID, or the dated ID (<uuid>_YYYY-MM-DD) of a transaction a schedule has posted. An upcoming scheduled occurrence is refused (this never deletes a schedule; use delete_scheduled_transaction). Always asks a person to approve. Show the transaction (get_transaction) to the user first. The full transaction is journaled, so undo_operation can recreate it, always with a new plain ID (never the original or dated ID), without its bank-import link and not tied to any schedule.",
+  input: object({ budget_id: budgetIdWrite(), transaction_id: id(TRANSACTION_ID_HELP) }),
   destructive: true,
   run: async (s, input) => {
     const budgetId = writeBudgetId(input.budget_id);
-    const transactionId = exactId("transaction", input.transaction_id);
+    const transactionId = writeTransactionId(input.transaction_id);
     const currency = await s.currency(budgetId);
     const digits = currency.decimal_digits;
-    const before = await api.getTransaction(s.ynab, budgetId, transactionId);
+    const before = await getTransactionForWrite(s.ynab, budgetId, transactionId);
     if (before.deleted) throw new SafetyError(`Transaction ${transactionId} is already deleted.`);
     const label = `${describeAmount(before.amount, digits, currency.iso_code)} on ${before.date} (${before.payee_name ?? "no payee"})`;
     return runApprovedWrite(s, {
@@ -590,16 +613,22 @@ export const deleteTransaction = defineMutation({
       budget_id: budgetId,
       summary: `Delete transaction ${transactionId}: ${label}.`,
       requests: [{ method: "DELETE", path: ynabPath`/plans/${budgetId}/transactions/${transactionId}` }],
-      finish: ([response]) => ({ deleted_transaction: formatTransaction(before, digits), raw: (response as { data?: { transaction?: Transaction } }).data?.transaction ?? null }),
+      finish: ([response]) => {
+        const deleted = (response as { data?: { transaction?: Transaction } } | null)?.data?.transaction;
+        if (!deleted || typeof deleted !== "object" || deleted.id !== transactionId || deleted.deleted !== true) {
+          throw new Error(`YNAB's response does not confirm that transaction ${transactionId} was deleted.`);
+        }
+        return { deleted_transaction: formatTransaction(before, digits), raw: deleted };
+      },
       verify: (result) =>
-        result.raw && result.raw.id === transactionId && result.raw.deleted === true ? [] : [`YNAB's response does not confirm that ${transactionId} was deleted`],
+        result.raw.id === transactionId && result.raw.deleted === true ? [] : [`YNAB's response does not confirm that ${transactionId} was deleted`],
       journal: () => ({
         budget_id: budgetId,
         tool: "delete_transaction",
         summary: `Deleted transaction ${transactionId}: ${label}.`,
         undo: { type: "recreate_transaction", original_id: transactionId, body: recreateBody(before) },
         before: { id: before.id, ...snapshotFields(before) },
-        note: before.import_id || before.matched_transaction_id ? "Recreating gives a new ID without the original bank-import link." : undefined,
+        note: deleteNote(transactionId, before),
       }),
     }).then(stripRaw);
   },
